@@ -1,0 +1,335 @@
+"""
+News scraper for 環境部、碳費、空汙 topics.
+Primary:  Perplexity AI sonar (built-in web search).
+Fallback: Google News RSS (feedparser, no API key).
+
+Set PERPLEXITY_API_KEY in environment or in a .env file next to this script.
+"""
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import feedparser
+from bs4 import BeautifulSoup
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+
+KEYWORDS = [
+    # 機關
+    "環境部",
+    # 氣候/減碳
+    "碳費", "碳排放", "淨零", "溫室氣體", "氣候變遷",
+    # 空氣品質
+    "空氣污染", "空汙", "PM2.5", "空氣品質",
+    # 環境評估
+    "環評",
+    # 廢棄物/循環
+    "資源循環", "廢棄物", "減塑",
+    # 水土污染
+    "水污染", "土壤污染",
+    # 化學物質
+    "化學物質", "毒化災",
+    # 執法/永續
+    "環保執法", "永續發展",
+]
+
+PERPLEXITY_MODEL = "sonar"
+
+# One query per topic group — 5 API calls/run
+PERPLEXITY_QUERIES = [
+    "台灣環境部最新政策新聞",
+    "台灣碳費碳排放淨零溫室氣體最新新聞",
+    "台灣空汙空氣污染PM2.5空氣品質最新新聞",
+    "台灣環評資源循環廢棄物減塑最新新聞",
+    "台灣水污染土壤污染化學物質毒化災最新新聞",
+]
+
+RSS_SOURCES = [
+    {
+        "name": "Google新聞-環境部",
+        "url": "https://news.google.com/rss/search?q=環境部+碳費&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+    },
+    {
+        "name": "Google新聞-空汙",
+        "url": "https://news.google.com/rss/search?q=空汙+空氣污染&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+    },
+    {
+        "name": "Google新聞-碳費",
+        "url": "https://news.google.com/rss/search?q=碳費+碳排放&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+    },
+]
+
+# ── Data model ────────────────────────────────────────────────────────────────
+
+@dataclass
+class NewsArticle:
+    title: str
+    summary: str
+    url: str
+    source: str
+    published: str
+    keywords_found: list = field(default_factory=list)
+    full_text: str = ""
+
+
+def find_keywords(text: str) -> list:
+    return [kw for kw in KEYWORDS if kw in text]
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _load_api_key() -> str | None:
+    """Read PERPLEXITY_API_KEY from environment, then from .env next to this file."""
+    key = os.environ.get("PERPLEXITY_API_KEY", "").strip()
+    if key:
+        return key
+
+    env_path = Path(__file__).parent / ".env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("PERPLEXITY_API_KEY"):
+                _, _, val = line.partition("=")
+                val = val.strip().strip('"').strip("'")
+                if val:
+                    return val
+    return None
+
+
+def _extract_json_list(text: str) -> list:
+    """Pull a JSON array out of a response that may have markdown fencing."""
+    # Strip ```json ... ``` fences
+    text = re.sub(r"```(?:json)?\s*", "", text).strip().rstrip("`").strip()
+
+    # Find outermost [ ... ]
+    start = text.find("[")
+    end = text.rfind("]")
+    if start == -1 or end == -1:
+        return []
+    try:
+        return json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+
+
+# ── Perplexity AI (sonar — built-in web search) ───────────────────────────────
+
+_SYSTEM_PROMPT = "你是台灣環境新聞助理，專門蒐集最新的台灣環境政策、碳費、空汙相關報導。"
+
+_USER_PROMPT = """\
+請搜尋「{query}」的**最近 7 天**新聞。
+
+回傳 **純 JSON 陣列**（不要 markdown、不要說明文字），每筆格式：
+[
+  {{
+    "title":     "新聞標題",
+    "summary":   "100 字以內摘要",
+    "source":    "媒體名稱",
+    "published": "YYYY-MM-DD",
+    "url":       "文章網址"
+  }}
+]
+
+最多 10 筆，僅包含與環境/碳費/空汙直接相關的報導。"""
+
+
+def _perplexity_search(query: str, client) -> list[NewsArticle]:
+    """One Perplexity call with sonar online search → list of NewsArticle."""
+    try:
+        response = client.chat.completions.create(
+            model=PERPLEXITY_MODEL,
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": _USER_PROMPT.format(query=query)},
+            ],
+            temperature=0,
+        )
+    except Exception as e:
+        print(f"[scraper] Perplexity API error for '{query}': {e}")
+        return []
+
+    raw_text = response.choices[0].message.content or ""
+
+    # ── Parse JSON from response ───────────────────────────────────────────
+    items = _extract_json_list(raw_text)
+
+    # ── Harvest citation URLs from response metadata as URL pool ──────────
+    url_pool: list[str] = []
+    try:
+        citations = response.citations  # list of URL strings
+        if citations:
+            url_pool = list(citations)
+    except AttributeError:
+        pass
+
+    articles: list[NewsArticle] = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    citation_index = 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title", "")).strip()
+        summary = str(item.get("summary", "")).strip()
+        source = str(item.get("source", "Perplexity Search")).strip()
+        published = str(item.get("published", today)).strip()
+        url = str(item.get("url", "")).strip()
+
+        if not title:
+            continue
+
+        # Fill missing URL from citation pool in order
+        if not url and citation_index < len(url_pool):
+            url = url_pool[citation_index]
+            citation_index += 1
+
+        combined = title + " " + summary
+        kw_found = find_keywords(combined)
+
+        articles.append(
+            NewsArticle(
+                title=title,
+                summary=summary[:300],
+                url=url,
+                source=source,
+                published=published,
+                keywords_found=kw_found if kw_found else [query.split()[0]],
+            )
+        )
+
+    return articles
+
+
+def scrape_perplexity(api_key: str) -> list[NewsArticle]:
+    """Run all queries via Perplexity sonar online search."""
+    try:
+        from openai import OpenAI
+    except ImportError:
+        print("[scraper] openai not installed. Run: pip install openai")
+        return []
+
+    client = OpenAI(api_key=api_key, base_url="https://api.perplexity.ai")
+    all_articles: list[NewsArticle] = []
+
+    for query in PERPLEXITY_QUERIES:
+        print(f"[scraper] Perplexity search: {query}")
+        results = _perplexity_search(query, client)
+        print(f"           → {len(results)} articles")
+        all_articles.extend(results)
+        time.sleep(1)
+
+    return all_articles
+
+
+# ── RSS fallback ──────────────────────────────────────────────────────────────
+
+def _scrape_rss_source(source: dict) -> list[NewsArticle]:
+    articles = []
+    try:
+        feed = feedparser.parse(source["url"])
+        for entry in feed.entries[:15]:
+            title = entry.get("title", "")
+            summary = BeautifulSoup(entry.get("summary", ""), "html.parser").get_text()
+            url = entry.get("link", "")
+            published = entry.get("published", datetime.now().strftime("%Y-%m-%d %H:%M"))
+
+            combined = title + " " + summary
+            kw_found = find_keywords(combined)
+            if not kw_found:
+                continue
+
+            articles.append(
+                NewsArticle(
+                    title=title,
+                    summary=summary[:300],
+                    url=url,
+                    source=source["name"],
+                    published=published,
+                    keywords_found=kw_found,
+                )
+            )
+            time.sleep(0.3)
+    except Exception as e:
+        print(f"[scraper] RSS error for {source['name']}: {e}")
+    return articles
+
+
+def scrape_rss_all() -> list[NewsArticle]:
+    all_articles = []
+    for source in RSS_SOURCES:
+        print(f"[scraper] RSS fetch: {source['name']}")
+        all_articles.extend(_scrape_rss_source(source))
+    return all_articles
+
+
+# ── Dedup & entry point ───────────────────────────────────────────────────────
+
+def deduplicate(articles: list[NewsArticle]) -> list[NewsArticle]:
+    """Remove duplicates by URL (exact) and by normalised title prefix (fuzzy)."""
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    unique = []
+    for a in articles:
+        # URL-based dedup (most reliable)
+        url_key = a.url.strip().rstrip("/")
+        if url_key and url_key in seen_urls:
+            continue
+
+        # Title-based dedup: strip whitespace/punctuation, take first 30 chars
+        title_key = re.sub(r"[\s\W]", "", a.title)[:30].lower()
+        if title_key and title_key in seen_titles:
+            continue
+
+        if url_key:
+            seen_urls.add(url_key)
+        if title_key:
+            seen_titles.add(title_key)
+        unique.append(a)
+    return unique
+
+
+def scrape_all() -> list[NewsArticle]:
+    """
+    Run Perplexity AI search and Google News RSS **in parallel**, then
+    merge and deduplicate the combined results.
+
+    If PERPLEXITY_API_KEY is not set, only RSS is used.
+    """
+    import concurrent.futures
+
+    api_key = _load_api_key()
+    futures_map: dict[str, concurrent.futures.Future] = {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        if api_key:
+            print("[scraper] Launching Perplexity + RSS in parallel...")
+            futures_map["perplexity"] = pool.submit(scrape_perplexity, api_key)
+        else:
+            print("[scraper] PERPLEXITY_API_KEY not set → RSS only")
+        futures_map["rss"] = pool.submit(scrape_rss_all)
+
+    perplexity_articles: list[NewsArticle] = []
+    rss_articles: list[NewsArticle] = []
+
+    if "perplexity" in futures_map:
+        try:
+            perplexity_articles = futures_map["perplexity"].result()
+        except Exception as e:
+            print(f"[scraper] Perplexity thread failed: {e}")
+
+    try:
+        rss_articles = futures_map["rss"].result()
+    except Exception as e:
+        print(f"[scraper] RSS thread failed: {e}")
+
+    print(f"[scraper] Perplexity: {len(perplexity_articles)} 則　RSS: {len(rss_articles)} 則　→ 合併去重中...")
+
+    # Perplexity results first so AI-searched data wins on title collision
+    combined = perplexity_articles + rss_articles
+    unique = deduplicate(combined)
+    print(f"[scraper] 去重後剩 {len(unique)} 則")
+    return unique

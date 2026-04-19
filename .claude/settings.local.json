@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pip install *)",
+      "WebFetch(domain:www.moenv.gov.tw)",
+      "WebFetch(domain:enews.moenv.gov.tw)"
+    ]
+  }
+}

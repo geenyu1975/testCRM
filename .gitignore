@@ -1,0 +1,14 @@
+# Environment / secrets
+.env
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Reports (generated output)
+news_scraper/daily_report.md
