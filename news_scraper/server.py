@@ -10,14 +10,20 @@ import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).parent
 RUNS_DIR = BASE_DIR / "runs"
 REPORTS_DIR = BASE_DIR / "reports"
 STATIC_DIR = BASE_DIR / "static"
+CONFIG_PATH = BASE_DIR / "config.json"
+
+
+class KeywordsBody(BaseModel):
+    keywords: list[str]
 
 sys.path.insert(0, str(BASE_DIR))
 
@@ -91,6 +97,30 @@ async def scrape_sse():
     )
 
 
+# ── Keywords ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/keywords")
+async def get_keywords_api():
+    from scraper import get_keywords
+    return {"keywords": get_keywords()}
+
+
+@app.put("/api/keywords")
+async def set_keywords_api(body: KeywordsBody):
+    keywords = [k.strip() for k in body.keywords if k.strip()]
+    if not keywords:
+        raise HTTPException(400, "關鍵字不得為空")
+    cfg = {}
+    if CONFIG_PATH.exists():
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    cfg["keywords"] = keywords
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"keywords": keywords}
+
+
 # ── Reports list ──────────────────────────────────────────────────────────────
 
 @app.get("/api/reports")
@@ -116,20 +146,40 @@ async def get_report(timestamp: str):
     return {"content": path.read_text(encoding="utf-8")}
 
 
-# ── Daily overview ────────────────────────────────────────────────────────────
+# ── Period overview ───────────────────────────────────────────────────────────
 
-@app.get("/api/daily/{date_str}")
-async def get_daily(date_str: str):
-    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
-        raise HTTPException(400, "日期格式錯誤")
+@app.get("/api/overview")
+async def get_overview(
+    start: str = Query(..., description="起始日期 YYYY-MM-DD"),
+    end:   str = Query(..., description="結束日期 YYYY-MM-DD"),
+):
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", start) or \
+       not re.match(r"^\d{4}-\d{2}-\d{2}$", end):
+        raise HTTPException(400, "日期格式錯誤（YYYY-MM-DD）")
+
+    try:
+        start_date = datetime.strptime(start, "%Y-%m-%d").date()
+        end_date   = datetime.strptime(end,   "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(400, "無效日期")
+
+    if start_date > end_date:
+        raise HTTPException(400, "起始日期不能晚於結束日期")
 
     if not RUNS_DIR.exists():
         return {"status": "no_data"}
 
-    run_files = [
-        f for f in sorted(RUNS_DIR.glob(f"{date_str}_*.json"))
-        if "_meta" not in f.name
-    ]
+    # Collect all article run files within date range
+    run_files = []
+    cur = start_date
+    while cur <= end_date:
+        date_str = cur.strftime("%Y-%m-%d")
+        run_files += [
+            f for f in sorted(RUNS_DIR.glob(f"{date_str}_*.json"))
+            if "_meta" not in f.name
+        ]
+        cur += timedelta(days=1)
+
     if not run_files:
         return {"status": "no_data"}
 
@@ -150,6 +200,8 @@ async def get_daily(date_str: str):
     articles = list(seen_urls.values())
     if not articles:
         return {"status": "no_data"}
+
+    period_label = start if start == end else f"{start} ～ {end}"
 
     from scraper import NewsArticle
     from analyzer import batch_analyze
@@ -199,7 +251,7 @@ async def get_daily(date_str: str):
         return lines
 
     content_lines = [
-        f"# 📰 {date_str} 當日輿情總覽",
+        f"# 📰 定期輿情總覽：{period_label}",
         "",
         f"> 合併 **{len(run_files)}** 次爬梳，共 **{len(articles)}** 則新聞",
         "",
@@ -209,7 +261,7 @@ async def get_daily(date_str: str):
         "",
         thermometer,
         "",
-        "### 🔍 重點摘要：今日負評前三名",
+        "### 🔍 重點摘要：負評前三名",
         "",
         top_neg,
         "---",

@@ -41,7 +41,7 @@
 
   <main class="max-w-5xl mx-auto px-4 py-5 space-y-5">
 
-    <!-- ① Scrape Control -->
+    <!-- ① 執行爬梳 -->
     <section class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
       <h2 class="text-base font-semibold text-gray-700 mb-3">🚀 執行爬梳</h2>
       <div class="flex items-center gap-3 mb-3">
@@ -64,39 +64,121 @@
       </div>
     </section>
 
-    <!-- ② Daily Overview -->
+    <!-- ② 關鍵字設定 -->
     <section class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
-      <h2 class="text-base font-semibold text-gray-700 mb-3">📅 當日輿情總覽</h2>
-      <div class="flex items-center gap-3 mb-4">
-        <input type="date" x-model="dailyDate"
-               class="border border-gray-300 rounded-lg px-3 py-1.5 text-sm
-                      focus:outline-none focus:ring-2 focus:ring-green-500" />
-        <button @click="loadDaily()"
-                :disabled="dailyLoading"
-                class="px-4 py-1.5 bg-green-700 hover:bg-green-800 disabled:bg-gray-400
-                       text-white text-sm font-semibold rounded-lg transition-colors"
-                x-text="dailyLoading ? '查詢中…' : '查詢'">
-        </button>
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="text-base font-semibold text-gray-700">⚙️ 輿情爬梳關鍵字設定</h2>
+        <div class="flex gap-2">
+          <!-- 非編輯模式：設定按鈕 -->
+          <button x-show="!editingKw"
+                  @click="startEditKw()"
+                  class="px-4 py-1.5 text-sm font-semibold text-green-700 border border-green-600
+                         rounded-lg hover:bg-green-50 transition-colors">
+            設定
+          </button>
+          <!-- 編輯模式：完成 / 取消 -->
+          <template x-if="editingKw">
+            <div class="flex gap-2">
+              <button @click="cancelEditKw()"
+                      class="px-3 py-1.5 text-sm text-gray-500 border border-gray-300
+                             rounded-lg hover:bg-gray-50 transition-colors">
+                取消
+              </button>
+              <button @click="saveKw()"
+                      :disabled="kwSaving"
+                      class="px-4 py-1.5 text-sm font-semibold text-white bg-green-700
+                             hover:bg-green-800 disabled:bg-gray-400 rounded-lg transition-colors"
+                      x-text="kwSaving ? '儲存中…' : '完成'">
+              </button>
+            </div>
+          </template>
+        </div>
       </div>
 
-      <!-- No data -->
-      <div x-show="dailyStatus === 'no_data'"
-           class="text-gray-400 text-center py-10 text-sm">
-        📭 該日期無資料
+      <!-- 顯示模式：關鍵字 tags -->
+      <div x-show="!editingKw" class="flex flex-wrap gap-2">
+        <template x-for="kw in keywords" :key="kw">
+          <span class="px-2.5 py-1 bg-green-100 text-green-800 text-xs font-medium rounded-full"
+                x-text="kw"></span>
+        </template>
+        <span x-show="keywords.length === 0" class="text-gray-400 text-sm">尚未設定關鍵字</span>
       </div>
-      <!-- Error -->
-      <div x-show="dailyStatus === 'error'"
-           class="text-red-400 text-center py-10 text-sm">
-        ⚠ 查詢失敗，請稍後再試
-      </div>
-      <!-- Content -->
-      <div x-show="dailyStatus === 'ok'"
-           class="md border-t border-gray-100 pt-4 max-h-[600px] overflow-y-auto"
-           x-html="renderMd(dailyContent)">
+
+      <!-- 編輯模式 -->
+      <div x-show="editingKw" class="space-y-3">
+        <!-- 現有關鍵字（可刪除） -->
+        <div class="flex flex-wrap gap-2">
+          <template x-for="(kw, idx) in tempKw" :key="kw">
+            <span class="flex items-center gap-1 pl-2.5 pr-1 py-1 bg-green-100 text-green-800
+                         text-xs font-medium rounded-full">
+              <span x-text="kw"></span>
+              <button @click="removeKw(idx)"
+                      class="w-4 h-4 flex items-center justify-center rounded-full
+                             hover:bg-green-300 text-green-700 font-bold leading-none">
+                ×
+              </button>
+            </span>
+          </template>
+          <span x-show="tempKw.length === 0" class="text-gray-400 text-xs">（無關鍵字）</span>
+        </div>
+        <!-- 新增關鍵字 -->
+        <div class="flex gap-2">
+          <input type="text"
+                 x-model="newKw"
+                 @keydown.enter="addKw()"
+                 placeholder="輸入新關鍵字後按 Enter 或點新增"
+                 class="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-sm
+                        focus:outline-none focus:ring-2 focus:ring-green-500" />
+          <button @click="addKw()"
+                  class="px-3 py-1.5 text-sm text-white bg-green-600 hover:bg-green-700
+                         rounded-lg transition-colors font-medium">
+            新增
+          </button>
+        </div>
+        <p x-show="kwError" class="text-red-500 text-xs" x-text="kwError"></p>
       </div>
     </section>
 
-    <!-- ③ Report History -->
+    <!-- ③ 定期輿情總覽 -->
+    <section class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+      <h2 class="text-base font-semibold text-gray-700 mb-3">📅 定期輿情總覽</h2>
+      <div class="flex flex-wrap items-end gap-3 mb-4">
+        <div class="flex flex-col gap-1">
+          <label class="text-xs text-gray-500 font-medium">起始日期</label>
+          <input type="date" x-model="overviewStart"
+                 class="border border-gray-300 rounded-lg px-3 py-1.5 text-sm
+                        focus:outline-none focus:ring-2 focus:ring-green-500" />
+        </div>
+        <div class="flex flex-col gap-1">
+          <label class="text-xs text-gray-500 font-medium">結束日期</label>
+          <input type="date" x-model="overviewEnd"
+                 class="border border-gray-300 rounded-lg px-3 py-1.5 text-sm
+                        focus:outline-none focus:ring-2 focus:ring-green-500" />
+        </div>
+        <button @click="loadOverview()"
+                :disabled="overviewLoading"
+                class="px-5 py-1.5 bg-green-700 hover:bg-green-800 disabled:bg-gray-400
+                       text-white text-sm font-semibold rounded-lg transition-colors"
+                x-text="overviewLoading ? '查詢中…' : '查詢'">
+        </button>
+        <span x-show="overviewRangeError" class="text-red-500 text-xs" x-text="overviewRangeError"></span>
+      </div>
+
+      <div x-show="overviewStatus === 'no_data'"
+           class="text-gray-400 text-center py-10 text-sm">
+        📭 該區間無資料
+      </div>
+      <div x-show="overviewStatus === 'error'"
+           class="text-red-400 text-center py-10 text-sm">
+        ⚠ 查詢失敗，請稍後再試
+      </div>
+      <div x-show="overviewStatus === 'ok'"
+           class="md border-t border-gray-100 pt-4 max-h-[600px] overflow-y-auto"
+           x-html="renderMd(overviewContent)">
+      </div>
+    </section>
+
+    <!-- ④ 歷史爬梳紀錄 -->
     <section class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
       <div class="flex items-center justify-between mb-3">
         <h2 class="text-base font-semibold text-gray-700">📋 歷史爬梳紀錄</h2>
@@ -154,16 +236,14 @@
   <!-- Report Modal -->
   <div x-show="modalOpen"
        x-transition:enter="transition ease-out duration-150"
-       x-transition:enter-start="opacity-0 scale-95"
-       x-transition:enter-end="opacity-100 scale-100"
+       x-transition:enter-start="opacity-0"
+       x-transition:enter-end="opacity-100"
        x-transition:leave="transition ease-in duration-100"
-       x-transition:leave-start="opacity-100 scale-100"
-       x-transition:leave-end="opacity-0 scale-95"
+       x-transition:leave-start="opacity-100"
+       x-transition:leave-end="opacity-0"
        class="fixed inset-0 z-50 flex items-center justify-center p-4"
        style="display:none">
-    <!-- Backdrop -->
     <div class="absolute inset-0 bg-black/50" @click="modalOpen = false"></div>
-    <!-- Panel -->
     <div class="relative bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col">
       <div class="flex items-center justify-between px-5 py-3 border-b border-gray-200 shrink-0">
         <h3 class="font-semibold text-gray-700 text-sm" x-text="'報告：' + modalTimestamp"></h3>
@@ -178,8 +258,11 @@
 
   <script>
     function app() {
+      const today = new Date().toISOString().slice(0, 10);
+      const weekAgo = new Date(Date.now() - 6 * 864e5).toISOString().slice(0, 10);
+
       return {
-        // Status
+        // Header
         lastRun: null,
         busy: false,
 
@@ -188,11 +271,21 @@
         scrapeStatus: '',
         logs: [],
 
-        // Daily overview
-        dailyDate: new Date().toISOString().slice(0, 10),
-        dailyStatus: '',
-        dailyContent: '',
-        dailyLoading: false,
+        // Keywords
+        keywords: [],
+        editingKw: false,
+        tempKw: [],
+        newKw: '',
+        kwSaving: false,
+        kwError: '',
+
+        // Overview
+        overviewStart: weekAgo,
+        overviewEnd: today,
+        overviewStatus: '',
+        overviewContent: '',
+        overviewLoading: false,
+        overviewRangeError: '',
 
         // History
         reports: [],
@@ -204,9 +297,14 @@
 
         async init() {
           marked.use({ breaks: true, gfm: true });
-          await Promise.all([this.loadStatus(), this.loadReports()]);
+          await Promise.all([
+            this.loadStatus(),
+            this.loadKeywords(),
+            this.loadReports(),
+          ]);
         },
 
+        // ── Status ──────────────────────────────────────────────────────────
         async loadStatus() {
           try {
             const d = await fetch('/api/status').then(r => r.json());
@@ -215,14 +313,13 @@
           } catch (_) {}
         },
 
+        // ── Scrape ──────────────────────────────────────────────────────────
         async startScrape() {
           if (this.scraping) return;
           this.scraping = true;
           this.scrapeStatus = '';
           this.logs = [];
-
           const es = new EventSource('/api/scrape');
-
           es.onmessage = (e) => {
             if (e.data === '__DONE__') {
               es.close();
@@ -238,7 +335,6 @@
               if (box) box.scrollTop = box.scrollHeight;
             });
           };
-
           es.onerror = () => {
             es.close();
             this.scraping = false;
@@ -246,26 +342,92 @@
           };
         },
 
-        async loadDaily() {
-          if (!this.dailyDate) return;
-          this.dailyLoading = true;
-          this.dailyStatus = '';
-          this.dailyContent = '';
+        // ── Keywords ────────────────────────────────────────────────────────
+        async loadKeywords() {
           try {
-            const d = await fetch(`/api/daily/${this.dailyDate}`).then(r => r.json());
-            if (d.status === 'no_data') {
-              this.dailyStatus = 'no_data';
-            } else {
-              this.dailyStatus = 'ok';
-              this.dailyContent = d.content;
-            }
+            const d = await fetch('/api/keywords').then(r => r.json());
+            this.keywords = d.keywords || [];
+          } catch (_) {}
+        },
+
+        startEditKw() {
+          this.tempKw = [...this.keywords];
+          this.newKw = '';
+          this.kwError = '';
+          this.editingKw = true;
+        },
+
+        addKw() {
+          const kw = this.newKw.trim();
+          this.kwError = '';
+          if (!kw) return;
+          if (this.tempKw.includes(kw)) {
+            this.kwError = '關鍵字已存在';
+            return;
+          }
+          this.tempKw.push(kw);
+          this.newKw = '';
+        },
+
+        removeKw(idx) {
+          this.tempKw.splice(idx, 1);
+        },
+
+        async saveKw() {
+          if (this.tempKw.length === 0) {
+            this.kwError = '至少須保留一個關鍵字';
+            return;
+          }
+          this.kwSaving = true;
+          this.kwError = '';
+          try {
+            const d = await fetch('/api/keywords', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ keywords: this.tempKw }),
+            }).then(r => r.json());
+            this.keywords = d.keywords;
+            this.editingKw = false;
           } catch (_) {
-            this.dailyStatus = 'error';
+            this.kwError = '儲存失敗，請稍後再試';
           } finally {
-            this.dailyLoading = false;
+            this.kwSaving = false;
           }
         },
 
+        cancelEditKw() {
+          this.editingKw = false;
+          this.newKw = '';
+          this.kwError = '';
+        },
+
+        // ── Overview ────────────────────────────────────────────────────────
+        async loadOverview() {
+          this.overviewRangeError = '';
+          if (!this.overviewStart || !this.overviewEnd) {
+            this.overviewRangeError = '請選擇起訖日期';
+            return;
+          }
+          if (this.overviewStart > this.overviewEnd) {
+            this.overviewRangeError = '起始日期不能晚於結束日期';
+            return;
+          }
+          this.overviewLoading = true;
+          this.overviewStatus = '';
+          this.overviewContent = '';
+          try {
+            const url = `/api/overview?start=${this.overviewStart}&end=${this.overviewEnd}`;
+            const d = await fetch(url).then(r => r.json());
+            this.overviewStatus = d.status === 'no_data' ? 'no_data' : 'ok';
+            this.overviewContent = d.content || '';
+          } catch (_) {
+            this.overviewStatus = 'error';
+          } finally {
+            this.overviewLoading = false;
+          }
+        },
+
+        // ── Reports ─────────────────────────────────────────────────────────
         async loadReports() {
           try {
             this.reports = await fetch('/api/reports').then(r => r.json());

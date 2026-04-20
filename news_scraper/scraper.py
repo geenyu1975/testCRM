@@ -18,24 +18,31 @@ from bs4 import BeautifulSoup
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
-KEYWORDS = [
-    # 機關
+DEFAULT_KEYWORDS = [
     "環境部",
-    # 氣候/減碳
     "碳費", "碳排放", "淨零", "溫室氣體", "氣候變遷",
-    # 空氣品質
     "空氣污染", "空汙", "PM2.5", "空氣品質",
-    # 環境評估
     "環評",
-    # 廢棄物/循環
     "資源循環", "廢棄物", "減塑",
-    # 水土污染
     "水污染", "土壤污染",
-    # 化學物質
     "化學物質", "毒化災",
-    # 執法/永續
     "環保執法", "永續發展",
 ]
+
+CONFIG_PATH = Path(__file__).parent / "config.json"
+
+
+def get_keywords() -> list[str]:
+    """Load keywords from config.json; fall back to DEFAULT_KEYWORDS."""
+    if CONFIG_PATH.exists():
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            kws = cfg.get("keywords")
+            if kws and isinstance(kws, list):
+                return [str(k).strip() for k in kws if str(k).strip()]
+        except Exception:
+            pass
+    return list(DEFAULT_KEYWORDS)
 
 PERPLEXITY_MODEL = "sonar"
 
@@ -79,7 +86,7 @@ class NewsArticle:
 
 
 def find_keywords(text: str) -> list:
-    return [kw for kw in KEYWORDS if kw in text]
+    return [kw for kw in get_keywords() if kw in text]
 
 
 def _parse_date(s: str) -> datetime | None:
