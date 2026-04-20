@@ -22,6 +22,8 @@ def load_today_previous(today: str) -> dict[str, dict]:
     if not RUNS_DIR.exists():
         return seen
     for f in sorted(RUNS_DIR.glob(f"{today}_*.json")):
+        if "_meta" in f.name:
+            continue
         for art in json.loads(f.read_text(encoding="utf-8")):
             url = art.get("url", "").strip().rstrip("/")
             if url:
