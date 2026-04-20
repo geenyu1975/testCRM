@@ -10,5 +10,7 @@ __pycache__/
 venv/
 env/
 
-# Reports (generated output)
+# Generated output (runs & reports)
+news_scraper/runs/
+news_scraper/reports/
 news_scraper/daily_report.md

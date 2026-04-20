@@ -1,11 +1,8 @@
 """
-Generates daily_report.md with news sentiment analysis and thermometer summary.
+Generates per-run timestamped markdown reports with sentiment analysis.
 """
 from datetime import datetime
 from pathlib import Path
-
-
-REPORT_PATH = Path(__file__).parent / "daily_report.md"
 
 THERMOMETER_LEVELS = [
     (0.80, "🌡️🔥🔥🔥 極度負面", "輿論高度不滿，需緊急關注"),
@@ -82,7 +79,7 @@ def _sentiment_icon(label: str) -> str:
     return {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(label, "❓")
 
 
-def generate_report(analyzed: list[tuple]) -> None:
+def generate_report(analyzed: list[tuple], report_path: Path) -> None:
     today = datetime.now().strftime("%Y-%m-%d")
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -121,7 +118,8 @@ def generate_report(analyzed: list[tuple]) -> None:
             return section
         for article, sentiment in articles:
             icon = _sentiment_icon(sentiment.label)
-            section.append(f"#### {icon} {article.title}")
+            update_badge = " `📝 內容已更新`" if article.is_updated else ""
+            section.append(f"#### {icon} {article.title}{update_badge}")
             section.append(f"")
             section.append(f"- **來源**：{article.source}")
             section.append(f"- **時間**：{article.published}")
@@ -137,6 +135,9 @@ def generate_report(analyzed: list[tuple]) -> None:
             if article.summary:
                 section.append(f"")
                 section.append(f"> {article.summary[:150]}...")
+            if article.is_updated and article.previous_summary:
+                section.append(f">")
+                section.append(f"> *前次摘要：{article.previous_summary[:120]}...*")
             section.append(f"")
         return section
 
@@ -150,5 +151,5 @@ def generate_report(analyzed: list[tuple]) -> None:
         f"*本報告由自動化腳本產生，情緒分析採關鍵詞比對法，僅供參考。*",
     ]
 
-    REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
-    print(f"[reporter] Report saved → {REPORT_PATH}")
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"[reporter] Report saved → {report_path}")

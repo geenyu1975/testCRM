@@ -74,10 +74,51 @@ class NewsArticle:
     published: str
     keywords_found: list = field(default_factory=list)
     full_text: str = ""
+    is_updated: bool = False       # True if same URL appeared before but content changed
+    previous_summary: str = ""     # Previous summary before the update
 
 
 def find_keywords(text: str) -> list:
     return [kw for kw in KEYWORDS if kw in text]
+
+
+def _parse_date(s: str) -> datetime | None:
+    """Parse RSS (RFC 822) and ISO date strings."""
+    from email.utils import parsedate_to_datetime
+    s = s.strip()
+    try:
+        return parsedate_to_datetime(s)
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def filter_today(articles: list["NewsArticle"], hours: int = 48) -> list["NewsArticle"]:
+    """Keep articles published within the last `hours` hours.
+    Articles with unparseable dates are kept to avoid silent data loss."""
+    from datetime import timezone, timedelta
+    cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=hours)
+    kept, dropped = [], 0
+    for a in articles:
+        dt = _parse_date(a.published)
+        if dt is None:
+            kept.append(a)
+            continue
+        # Make timezone-aware for comparison
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt >= cutoff:
+            kept.append(a)
+        else:
+            dropped += 1
+    if dropped:
+        print(f"[scraper] 過濾舊新聞：捨棄 {dropped} 則（逾 {hours} 小時），保留 {len(kept)} 則")
+    return kept
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
