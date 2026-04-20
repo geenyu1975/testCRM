@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>環境政策輿情分析系統</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
+  <style>
+    .md h1{font-size:1.4rem;font-weight:700;margin:1rem 0 .5rem}
+    .md h2{font-size:1.2rem;font-weight:700;margin:.9rem 0 .4rem;color:#166534}
+    .md h3{font-size:1.05rem;font-weight:600;margin:.75rem 0 .4rem;color:#1f2937}
+    .md h4{font-size:.95rem;font-weight:600;margin:.6rem 0 .25rem}
+    .md p{margin:.4rem 0;line-height:1.65}
+    .md table{border-collapse:collapse;width:100%;margin:.5rem 0;font-size:.85rem}
+    .md th,.md td{border:1px solid #d1d5db;padding:.3rem .7rem;text-align:left}
+    .md th{background:#f9fafb;font-weight:600}
+    .md blockquote{border-left:3px solid #9ca3af;padding-left:.9rem;color:#6b7280;margin:.4rem 0;font-size:.9rem}
+    .md code{background:#f3f4f6;padding:.1rem .35rem;border-radius:.25rem;font-size:.85rem;font-family:monospace}
+    .md hr{border:none;border-top:1px solid #e5e7eb;margin:.9rem 0}
+    .md a{color:#15803d;text-decoration:underline}
+    .md ul{list-style:disc;padding-left:1.4rem;margin:.4rem 0}
+    .md li{margin:.2rem 0;line-height:1.6}
+    .md strong{font-weight:700}
+  </style>
+</head>
+<body class="bg-gray-100 min-h-screen" x-data="app()" x-init="init()">
+
+  <!-- Header -->
+  <header class="bg-green-800 text-white shadow-md sticky top-0 z-40">
+    <div class="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
+      <div>
+        <h1 class="text-lg font-bold tracking-wide">🌿 環境政策輿情分析系統</h1>
+        <p class="text-green-300 text-xs mt-0.5"
+           x-text="lastRun ? '最後爬梳：' + lastRun : '尚無執行紀錄'"></p>
+      </div>
+      <span x-show="busy" class="text-xs text-green-200 animate-pulse font-medium">● 執行中</span>
+    </div>
+  </header>
+
+  <main class="max-w-5xl mx-auto px-4 py-5 space-y-5">
+
+    <!-- ① Scrape Control -->
+    <section class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+      <h2 class="text-base font-semibold text-gray-700 mb-3">🚀 執行爬梳</h2>
+      <div class="flex items-center gap-3 mb-3">
+        <button @click="startScrape()"
+                :disabled="scraping"
+                class="px-5 py-2 bg-green-700 hover:bg-green-800 disabled:bg-gray-400
+                       text-white text-sm font-semibold rounded-lg transition-colors"
+                x-text="scraping ? '爬梳中…' : '立即爬梳'">
+        </button>
+        <span x-show="scrapeStatus === 'done'" class="text-green-600 text-sm font-medium">✓ 完成</span>
+        <span x-show="scrapeStatus === 'error'" class="text-red-500 text-sm">⚠ 執行失敗</span>
+      </div>
+      <!-- Log -->
+      <div x-show="logs.length > 0"
+           x-ref="logBox"
+           class="bg-gray-900 text-green-300 font-mono text-xs rounded-lg p-3 h-44 overflow-y-auto leading-5">
+        <template x-for="(line, i) in logs" :key="i">
+          <div x-text="line"></div>
+        </template>
+      </div>
+    </section>
+
+    <!-- ② Daily Overview -->
+    <section class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+      <h2 class="text-base font-semibold text-gray-700 mb-3">📅 當日輿情總覽</h2>
+      <div class="flex items-center gap-3 mb-4">
+        <input type="date" x-model="dailyDate"
+               class="border border-gray-300 rounded-lg px-3 py-1.5 text-sm
+                      focus:outline-none focus:ring-2 focus:ring-green-500" />
+        <button @click="loadDaily()"
+                :disabled="dailyLoading"
+                class="px-4 py-1.5 bg-green-700 hover:bg-green-800 disabled:bg-gray-400
+                       text-white text-sm font-semibold rounded-lg transition-colors"
+                x-text="dailyLoading ? '查詢中…' : '查詢'">
+        </button>
+      </div>
+
+      <!-- No data -->
+      <div x-show="dailyStatus === 'no_data'"
+           class="text-gray-400 text-center py-10 text-sm">
+        📭 該日期無資料
+      </div>
+      <!-- Error -->
+      <div x-show="dailyStatus === 'error'"
+           class="text-red-400 text-center py-10 text-sm">
+        ⚠ 查詢失敗，請稍後再試
+      </div>
+      <!-- Content -->
+      <div x-show="dailyStatus === 'ok'"
+           class="md border-t border-gray-100 pt-4 max-h-[600px] overflow-y-auto"
+           x-html="renderMd(dailyContent)">
+      </div>
+    </section>
+
+    <!-- ③ Report History -->
+    <section class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="text-base font-semibold text-gray-700">📋 歷史爬梳紀錄</h2>
+        <button @click="loadReports()"
+                class="text-xs text-green-700 hover:underline">重新整理</button>
+      </div>
+
+      <div x-show="reports.length === 0"
+           class="text-gray-400 text-sm text-center py-8">尚無歷史紀錄</div>
+
+      <div x-show="reports.length > 0" class="overflow-x-auto">
+        <table class="w-full text-sm border-collapse">
+          <thead>
+            <tr class="bg-gray-50 text-gray-500 text-xs uppercase tracking-wide">
+              <th class="text-left py-2 px-3 border-b border-gray-200">日期時間</th>
+              <th class="text-center py-2 px-3 border-b border-gray-200">🟢 正</th>
+              <th class="text-center py-2 px-3 border-b border-gray-200">⬜ 中</th>
+              <th class="text-center py-2 px-3 border-b border-gray-200">🔴 負</th>
+              <th class="text-center py-2 px-3 border-b border-gray-200">合計</th>
+              <th class="text-center py-2 px-3 border-b border-gray-200">新增 / 更新</th>
+              <th class="py-2 px-3 border-b border-gray-200"></th>
+            </tr>
+          </thead>
+          <tbody>
+            <template x-for="r in reports" :key="r.timestamp">
+              <tr class="border-b border-gray-100 hover:bg-gray-50 transition-colors">
+                <td class="py-2 px-3 text-gray-700 whitespace-nowrap" x-text="r.datetime"></td>
+                <td class="py-2 px-3 text-center text-green-600 font-semibold" x-text="r.pos"></td>
+                <td class="py-2 px-3 text-center text-gray-400" x-text="r.neu"></td>
+                <td class="py-2 px-3 text-center text-red-500 font-semibold" x-text="r.neg"></td>
+                <td class="py-2 px-3 text-center text-gray-600" x-text="r.total"></td>
+                <td class="py-2 px-3 text-center text-gray-500">
+                  <span class="text-green-700 font-medium" x-text="'+' + r.new_count"></span>
+                  <span x-show="r.updated_count > 0"
+                        class="ml-1 text-blue-500 text-xs"
+                        x-text="'📝×' + r.updated_count"></span>
+                </td>
+                <td class="py-2 px-3">
+                  <button @click="viewReport(r.timestamp)"
+                          class="text-green-700 hover:text-green-900 text-xs font-semibold
+                                 border border-green-600 rounded px-2 py-0.5 hover:bg-green-50
+                                 transition-colors">
+                    查看
+                  </button>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Report Modal -->
+  <div x-show="modalOpen"
+       x-transition:enter="transition ease-out duration-150"
+       x-transition:enter-start="opacity-0 scale-95"
+       x-transition:enter-end="opacity-100 scale-100"
+       x-transition:leave="transition ease-in duration-100"
+       x-transition:leave-start="opacity-100 scale-100"
+       x-transition:leave-end="opacity-0 scale-95"
+       class="fixed inset-0 z-50 flex items-center justify-center p-4"
+       style="display:none">
+    <!-- Backdrop -->
+    <div class="absolute inset-0 bg-black/50" @click="modalOpen = false"></div>
+    <!-- Panel -->
+    <div class="relative bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col">
+      <div class="flex items-center justify-between px-5 py-3 border-b border-gray-200 shrink-0">
+        <h3 class="font-semibold text-gray-700 text-sm" x-text="'報告：' + modalTimestamp"></h3>
+        <button @click="modalOpen = false"
+                class="text-gray-400 hover:text-gray-700 text-lg leading-none">✕</button>
+      </div>
+      <div class="md overflow-y-auto p-5 flex-1"
+           x-html="renderMd(modalContent)">
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function app() {
+      return {
+        // Status
+        lastRun: null,
+        busy: false,
+
+        // Scrape
+        scraping: false,
+        scrapeStatus: '',
+        logs: [],
+
+        // Daily overview
+        dailyDate: new Date().toISOString().slice(0, 10),
+        dailyStatus: '',
+        dailyContent: '',
+        dailyLoading: false,
+
+        // History
+        reports: [],
+
+        // Modal
+        modalOpen: false,
+        modalTimestamp: '',
+        modalContent: '',
+
+        async init() {
+          marked.use({ breaks: true, gfm: true });
+          await Promise.all([this.loadStatus(), this.loadReports()]);
+        },
+
+        async loadStatus() {
+          try {
+            const d = await fetch('/api/status').then(r => r.json());
+            this.lastRun = d.last_run;
+            this.busy = d.busy;
+          } catch (_) {}
+        },
+
+        async startScrape() {
+          if (this.scraping) return;
+          this.scraping = true;
+          this.scrapeStatus = '';
+          this.logs = [];
+
+          const es = new EventSource('/api/scrape');
+
+          es.onmessage = (e) => {
+            if (e.data === '__DONE__') {
+              es.close();
+              this.scraping = false;
+              this.scrapeStatus = 'done';
+              this.loadStatus();
+              this.loadReports();
+              return;
+            }
+            this.logs.push(e.data);
+            this.$nextTick(() => {
+              const box = this.$refs.logBox;
+              if (box) box.scrollTop = box.scrollHeight;
+            });
+          };
+
+          es.onerror = () => {
+            es.close();
+            this.scraping = false;
+            this.scrapeStatus = 'error';
+          };
+        },
+
+        async loadDaily() {
+          if (!this.dailyDate) return;
+          this.dailyLoading = true;
+          this.dailyStatus = '';
+          this.dailyContent = '';
+          try {
+            const d = await fetch(`/api/daily/${this.dailyDate}`).then(r => r.json());
+            if (d.status === 'no_data') {
+              this.dailyStatus = 'no_data';
+            } else {
+              this.dailyStatus = 'ok';
+              this.dailyContent = d.content;
+            }
+          } catch (_) {
+            this.dailyStatus = 'error';
+          } finally {
+            this.dailyLoading = false;
+          }
+        },
+
+        async loadReports() {
+          try {
+            this.reports = await fetch('/api/reports').then(r => r.json());
+          } catch (_) {}
+        },
+
+        async viewReport(timestamp) {
+          try {
+            const d = await fetch(`/api/reports/${timestamp}`).then(r => r.json());
+            this.modalTimestamp = timestamp;
+            this.modalContent = d.content;
+            this.modalOpen = true;
+          } catch (_) {}
+        },
+
+        renderMd(content) {
+          return content ? marked.parse(content) : '';
+        },
+      };
+    }
+  </script>
+</body>
+</html>

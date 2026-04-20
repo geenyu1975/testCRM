@@ -29,6 +29,25 @@ def load_today_previous(today: str) -> dict[str, dict]:
     return seen
 
 
+def save_meta(timestamp: str, new_count: int, updated_count: int,
+              pos: int, neu: int, neg: int) -> None:
+    RUNS_DIR.mkdir(exist_ok=True)
+    dt = datetime.strptime(timestamp, "%Y-%m-%d_%H%M%S")
+    meta = {
+        "timestamp": timestamp,
+        "datetime": dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": dt.strftime("%Y-%m-%d"),
+        "new_count": new_count,
+        "updated_count": updated_count,
+        "pos": pos,
+        "neu": neu,
+        "neg": neg,
+        "total": pos + neu + neg,
+    }
+    path = RUNS_DIR / f"{timestamp}_meta.json"
+    path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def save_run(articles: list[NewsArticle], timestamp: str) -> Path:
     RUNS_DIR.mkdir(exist_ok=True)
     path = RUNS_DIR / f"{timestamp}.json"
@@ -124,6 +143,7 @@ def main():
     REPORTS_DIR.mkdir(exist_ok=True)
     report_path = REPORTS_DIR / f"{timestamp}_report.md"
     generate_report(analyzed, report_path)
+    save_meta(timestamp, brand_new, updated, pos, neu, neg)
 
     print(f"\n完成！報告已存 → reports/{report_path.name}")
 

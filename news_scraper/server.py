@@ -1,0 +1,231 @@
+"""
+FastAPI backend for 環境政策輿情分析系統.
+Usage: python server.py   (then open http://localhost:8000)
+"""
+import asyncio
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+BASE_DIR = Path(__file__).parent
+RUNS_DIR = BASE_DIR / "runs"
+REPORTS_DIR = BASE_DIR / "reports"
+STATIC_DIR = BASE_DIR / "static"
+
+sys.path.insert(0, str(BASE_DIR))
+
+app = FastAPI(title="環境政策輿情分析系統")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+_scrape_lock = asyncio.Lock()
+
+
+# ── Pages ─────────────────────────────────────────────────────────────────────
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+
+# ── Status ────────────────────────────────────────────────────────────────────
+
+@app.get("/api/status")
+async def status():
+    last_run = None
+    if RUNS_DIR.exists():
+        meta_files = sorted(RUNS_DIR.glob("*_meta.json"), reverse=True)
+        if meta_files:
+            try:
+                meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+                last_run = meta.get("datetime")
+            except Exception:
+                pass
+    return {"last_run": last_run, "busy": _scrape_lock.locked()}
+
+
+# ── Scrape (SSE) ──────────────────────────────────────────────────────────────
+
+@app.get("/api/scrape")
+async def scrape_sse():
+    async def event_stream():
+        if _scrape_lock.locked():
+            yield "data: [!] 已有爬梳任務執行中，請稍後再試。\n\n"
+            yield "data: __DONE__\n\n"
+            return
+
+        async with _scrape_lock:
+            env = {
+                **os.environ,
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUTF8": "1",
+            }
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(BASE_DIR / "main.py"),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=str(BASE_DIR),
+                env=env,
+            )
+            async for line in proc.stdout:
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    yield f"data: {text}\n\n"
+            await proc.wait()
+            if proc.returncode == 0:
+                yield "data: __DONE__\n\n"
+            else:
+                yield f"data: [!] 執行結束（exit {proc.returncode}）\n\n"
+                yield "data: __DONE__\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ── Reports list ──────────────────────────────────────────────────────────────
+
+@app.get("/api/reports")
+async def list_reports():
+    if not RUNS_DIR.exists():
+        return []
+    result = []
+    for f in sorted(RUNS_DIR.glob("*_meta.json"), reverse=True):
+        try:
+            result.append(json.loads(f.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    return result
+
+
+@app.get("/api/reports/{timestamp}")
+async def get_report(timestamp: str):
+    if not re.match(r"^\d{4}-\d{2}-\d{2}_\d{6}$", timestamp):
+        raise HTTPException(400, "格式錯誤")
+    path = REPORTS_DIR / f"{timestamp}_report.md"
+    if not path.exists():
+        raise HTTPException(404, "報告不存在")
+    return {"content": path.read_text(encoding="utf-8")}
+
+
+# ── Daily overview ────────────────────────────────────────────────────────────
+
+@app.get("/api/daily/{date_str}")
+async def get_daily(date_str: str):
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+        raise HTTPException(400, "日期格式錯誤")
+
+    if not RUNS_DIR.exists():
+        return {"status": "no_data"}
+
+    run_files = [
+        f for f in sorted(RUNS_DIR.glob(f"{date_str}_*.json"))
+        if "_meta" not in f.name
+    ]
+    if not run_files:
+        return {"status": "no_data"}
+
+    # Merge: later runs overwrite earlier ones on same URL
+    seen_urls: dict[str, dict] = {}
+    seen_titles: set[str] = set()
+    for f in run_files:
+        for art in json.loads(f.read_text(encoding="utf-8")):
+            url = art.get("url", "").strip().rstrip("/")
+            title_key = re.sub(r"[\s\W]", "", art.get("title", ""))[:30].lower()
+            if url:
+                seen_urls[url] = art
+            elif title_key and title_key not in seen_titles:
+                seen_urls[f"__t_{title_key}"] = art
+            if title_key:
+                seen_titles.add(title_key)
+
+    articles = list(seen_urls.values())
+    if not articles:
+        return {"status": "no_data"}
+
+    from scraper import NewsArticle
+    from analyzer import batch_analyze
+    from reporter import _thermometer_bar, _top_negative_summary, _sentiment_icon
+
+    news_objs = [
+        NewsArticle(
+            title=a.get("title", ""),
+            summary=a.get("summary", ""),
+            url=a.get("url", ""),
+            source=a.get("source", ""),
+            published=a.get("published", ""),
+            keywords_found=a.get("keywords_found", []),
+        )
+        for a in articles
+    ]
+
+    analyzed = batch_analyze(news_objs)
+    pos_arts = [(a, s) for a, s in analyzed if s.label == "正向"]
+    neu_arts = [(a, s) for a, s in analyzed if s.label == "中立"]
+    neg_arts = [(a, s) for a, s in analyzed if s.label == "負向"]
+
+    thermometer = _thermometer_bar(len(pos_arts), len(neu_arts), len(neg_arts))
+    top_neg = _top_negative_summary(neg_arts)
+
+    def render_section(title, arts):
+        lines = [f"### {title}（{len(arts)} 則）", ""]
+        if not arts:
+            return lines + ["（本日無相關報導）", ""]
+        for article, sentiment in arts:
+            icon = _sentiment_icon(sentiment.label)
+            lines += [f"#### {icon} {article.title}", ""]
+            lines += [f"- **來源**：{article.source}"]
+            lines += [f"- **時間**：{article.published}"]
+            lines += [f"- **關鍵字**：{', '.join(article.keywords_found)}"]
+            if sentiment.pos_hits or sentiment.neg_hits:
+                hits = []
+                if sentiment.pos_hits:
+                    hits.append(f"正向詞：{', '.join(sentiment.pos_hits[:3])}")
+                if sentiment.neg_hits:
+                    hits.append(f"負向詞：{', '.join(sentiment.neg_hits[:3])}")
+                lines += [f"- **情緒線索**：{' ｜ '.join(hits)}"]
+            lines += [f"- **連結**：[閱讀全文]({article.url})"]
+            if article.summary:
+                lines += ["", f"> {article.summary[:150]}..."]
+            lines += [""]
+        return lines
+
+    content_lines = [
+        f"# 📰 {date_str} 當日輿情總覽",
+        "",
+        f"> 合併 **{len(run_files)}** 次爬梳，共 **{len(articles)}** 則新聞",
+        "",
+        "---",
+        "",
+        "## 🌡️ 輿情溫度計",
+        "",
+        thermometer,
+        "",
+        "### 🔍 重點摘要：今日負評前三名",
+        "",
+        top_neg,
+        "---",
+        "",
+        "## 📋 新聞列表",
+        "",
+        *render_section("🔴 負向報導", neg_arts),
+        *render_section("🟢 正向報導", pos_arts),
+        *render_section("⬜ 中立報導", neu_arts),
+    ]
+
+    return {"status": "ok", "content": "\n".join(content_lines), "total": len(articles)}
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=False)
