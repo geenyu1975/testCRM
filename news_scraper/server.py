@@ -276,6 +276,143 @@ async def get_overview(
     return {"status": "ok", "content": "\n".join(content_lines), "total": len(articles)}
 
 
+# ── MOENV-style report (SSE) ─────────────────────────────────────────────────
+
+def _load_articles_for_range(start_date, end_date) -> tuple[list, str]:
+    """共用：讀取日期範圍內文章並回傳 (news_objs, period_label)。"""
+    from scraper import NewsArticle
+
+    run_files = []
+    cur = start_date
+    while cur <= end_date:
+        date_str = cur.strftime("%Y-%m-%d")
+        run_files += [
+            f for f in sorted(RUNS_DIR.glob(f"{date_str}_*.json"))
+            if "_meta" not in f.name
+        ]
+        cur += timedelta(days=1)
+
+    if not run_files:
+        return [], ""
+
+    seen_urls: dict[str, dict] = {}
+    seen_titles: set[str] = set()
+    for f in run_files:
+        for art in json.loads(f.read_text(encoding="utf-8")):
+            url       = art.get("url", "").strip().rstrip("/")
+            title_key = re.sub(r"[\s\W]", "", art.get("title", ""))[:30].lower()
+            if url:
+                seen_urls[url] = art
+            elif title_key and title_key not in seen_titles:
+                seen_urls[f"__t_{title_key}"] = art
+            if title_key:
+                seen_titles.add(title_key)
+
+    articles = list(seen_urls.values())
+    news_objs = [
+        NewsArticle(
+            title          = a.get("title", ""),
+            summary        = a.get("summary", ""),
+            url            = a.get("url", ""),
+            source         = a.get("source", ""),
+            published      = a.get("published", ""),
+            keywords_found = a.get("keywords_found", []),
+        )
+        for a in articles
+    ]
+
+    period_label = (
+        start_date.strftime("%Y-%m-%d")
+        if start_date == end_date
+        else f"{start_date.strftime('%Y-%m-%d')} ～ {end_date.strftime('%Y-%m-%d')}"
+    )
+    return news_objs, period_label
+
+
+@app.get("/api/moenv-report")
+async def moenv_report_sse(
+    start: str = Query(..., description="起始日期 YYYY-MM-DD"),
+    end:   str = Query(..., description="結束日期 YYYY-MM-DD"),
+):
+    """SSE：生成仿環境部格式輿情報告，邊生成邊串流進度，最後推送完整 Markdown。"""
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", start) or \
+       not re.match(r"^\d{4}-\d{2}-\d{2}$", end):
+        raise HTTPException(400, "日期格式錯誤")
+
+    try:
+        start_date = datetime.strptime(start, "%Y-%m-%d").date()
+        end_date   = datetime.strptime(end,   "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(400, "無效日期")
+
+    if start_date > end_date:
+        raise HTTPException(400, "起始日期不能晚於結束日期")
+
+    if not RUNS_DIR.exists():
+        raise HTTPException(404, "尚無爬梳資料")
+
+    async def event_stream():
+        import asyncio
+        from analyzer import batch_analyze
+        from reporter_moenv import generate_moenv_report
+
+        queue: asyncio.Queue = asyncio.Queue()
+        loop = asyncio.get_event_loop()
+
+        def progress_cb(msg: str):
+            loop.call_soon_threadsafe(queue.put_nowait, ("log", msg))
+
+        def run_generation():
+            news_objs, period_label = _load_articles_for_range(start_date, end_date)
+            if not news_objs:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", "查無資料"))
+                return
+            loop.call_soon_threadsafe(
+                queue.put_nowait,
+                ("log", f"載入 {len(news_objs)} 則新聞，開始分析...")
+            )
+            analyzed = batch_analyze(news_objs)
+            md = generate_moenv_report(
+                analyzed, period_label, progress_cb=progress_cb
+            )
+            # 儲存報告
+            REPORTS_DIR.mkdir(exist_ok=True)
+            fname = f"{start}_to_{end}_moenv_report.md"
+            (REPORTS_DIR / fname).write_text(md, encoding="utf-8")
+            loop.call_soon_threadsafe(queue.put_nowait, ("done", md))
+
+        future = loop.run_in_executor(None, run_generation)
+
+        while True:
+            try:
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=120)
+            except asyncio.TimeoutError:
+                yield "data: [!] 生成逾時\n\n"
+                yield "data: __ERROR__\n\n"
+                return
+
+            if kind == "log":
+                yield f"data: {payload}\n\n"
+            elif kind == "error":
+                yield f"data: [!] {payload}\n\n"
+                yield "data: __ERROR__\n\n"
+                return
+            elif kind == "done":
+                # 把整份 Markdown 編碼後一次送出
+                import base64, json as _json
+                encoded = base64.b64encode(payload.encode("utf-8")).decode()
+                yield f"data: __REPORT__:{encoded}\n\n"
+                return
+
+        await future  # ensure thread is cleaned up
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
