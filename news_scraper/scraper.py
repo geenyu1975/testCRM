@@ -46,29 +46,39 @@ def get_keywords() -> list[str]:
 
 PERPLEXITY_MODEL = "sonar"
 
-# One query per topic group — 5 API calls/run
-PERPLEXITY_QUERIES = [
-    "台灣環境部最新政策新聞",
-    "台灣碳費碳排放淨零溫室氣體最新新聞",
-    "台灣空汙空氣污染PM2.5空氣品質最新新聞",
-    "台灣環評資源循環廢棄物減塑最新新聞",
-    "台灣水污染土壤污染化學物質毒化災最新新聞",
-]
+# ── 動態查詢建構（根據 config.json 關鍵字，取代硬寫查詢） ──────────────────────
 
-RSS_SOURCES = [
-    {
-        "name": "Google新聞-環境部",
-        "url": "https://news.google.com/rss/search?q=環境部+碳費&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
-    },
-    {
-        "name": "Google新聞-空汙",
-        "url": "https://news.google.com/rss/search?q=空汙+空氣污染&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
-    },
-    {
-        "name": "Google新聞-碳費",
-        "url": "https://news.google.com/rss/search?q=碳費+碳排放&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
-    },
-]
+def build_perplexity_queries(keywords: list[str], batch_size: int = 4) -> list[str]:
+    """
+    將關鍵字分批（每批 batch_size 個），組成 Perplexity 搜尋查詢。
+    例如 ["碳費","環評","非法棄置","資源回收"] → "台灣碳費、環評、非法棄置、資源回收最新新聞"
+    """
+    queries = []
+    for i in range(0, len(keywords), batch_size):
+        batch = keywords[i : i + batch_size]
+        kw_str = "、".join(batch)
+        queries.append(f"台灣{kw_str}最新新聞")
+    return queries
+
+
+def build_rss_sources(keywords: list[str], batch_size: int = 3) -> list[dict]:
+    """
+    將關鍵字分批（每批 batch_size 個），組成 Google News RSS 來源。
+    例如 ["碳費","環評","非法棄置"] →
+        name: "Google新聞-碳費/環評"
+        url:  https://news.google.com/rss/search?q=碳費+環評+非法棄置&...
+    """
+    sources = []
+    for i in range(0, len(keywords), batch_size):
+        batch = keywords[i : i + batch_size]
+        q = "+".join(batch)
+        name = "Google新聞-" + "/".join(batch[:2])
+        url = (
+            f"https://news.google.com/rss/search"
+            f"?q={q}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+        )
+        sources.append({"name": name, "url": url})
+    return sources
 
 # ── Data model ────────────────────────────────────────────────────────────────
 
@@ -253,7 +263,8 @@ def _perplexity_search(query: str, client) -> list[NewsArticle]:
 
 
 def scrape_perplexity(api_key: str) -> list[NewsArticle]:
-    """Run all queries via Perplexity sonar online search."""
+    """Run all queries via Perplexity sonar online search.
+    Queries are built dynamically from the current keyword list."""
     try:
         from openai import OpenAI
     except ImportError:
@@ -263,7 +274,11 @@ def scrape_perplexity(api_key: str) -> list[NewsArticle]:
     client = OpenAI(api_key=api_key, base_url="https://api.perplexity.ai")
     all_articles: list[NewsArticle] = []
 
-    for query in PERPLEXITY_QUERIES:
+    keywords = get_keywords()
+    queries = build_perplexity_queries(keywords)
+    print(f"[scraper] 關鍵字 {len(keywords)} 個 → 分為 {len(queries)} 個 Perplexity 查詢")
+
+    for query in queries:
         print(f"[scraper] Perplexity search: {query}")
         results = _perplexity_search(query, client)
         print(f"           → {len(results)} articles")
@@ -307,8 +322,14 @@ def _scrape_rss_source(source: dict) -> list[NewsArticle]:
 
 
 def scrape_rss_all() -> list[NewsArticle]:
+    """Fetch from Google News RSS.
+    Sources are built dynamically from the current keyword list."""
+    keywords = get_keywords()
+    sources = build_rss_sources(keywords)
+    print(f"[scraper] 關鍵字 {len(keywords)} 個 → 分為 {len(sources)} 個 RSS 來源")
+
     all_articles = []
-    for source in RSS_SOURCES:
+    for source in sources:
         print(f"[scraper] RSS fetch: {source['name']}")
         all_articles.extend(_scrape_rss_source(source))
     return all_articles
