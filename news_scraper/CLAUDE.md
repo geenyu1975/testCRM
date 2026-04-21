@@ -180,6 +180,57 @@ news_scraper/
 
 ---
 
+---
+
+## 方案三：BERT + 規則混合情緒分析引擎（analyzer_hybrid.py）— 2026-04-21 新增
+
+### 架構
+```
+標題 + 摘要
+    ↓ 行政短語遮蔽（NEUTRAL_ADMIN_PHRASES）
+    ├─→ BERT（Erlangshen-Roberta-110M）→ bert_score ∈ [-1, +1]   ×0.6
+    └─→ 規則引擎（方案一）            → rule_score ∈ [-1, +1]   ×0.4
+               ↓ 加權合併 combined = 0.6×bert + 0.4×rule
+               ↓ 動態閾值判斷
+               最終情緒標籤
+```
+
+### 動態閾值設計（解決 BERT 行政公告偏誤）
+- **規則引擎有命中**（`|rule_score| > 0.1`）：閾值 ±0.20（兩引擎協作）
+- **規則引擎靜默**（`|rule_score| ≤ 0.1`）：閾值 ±0.55（要求 BERT 更高信心）
+  - 原因：BERT 對「發布」「修正」等行政動詞有正向偏誤，需規則引擎校正
+  - 若規則引擎完全無法判斷，保守歸入中立，避免誤判行政公告
+
+### 補充詞彙（不影響 analyzer.py）
+- `EXTRA_NEGATIVE_PHRASES`：「最高罰」「違者最高罰」「專案督察」「強制停工」
+- `EXTRA_NEGATIVE_KEYWORDS`：「違者」「裁罰」「停業」
+
+### 退回機制
+- `transformers` 未安裝 → 自動退回方案一（`analyzer.py`），功能無損
+- BERT 推論失敗（個別文章）→ 改用方案一分析該篇
+
+### 模式查詢
+- `is_bert_available()` → 觸發懶載，回傳 bool
+- `get_analyzer_mode()` → 不觸發載入，回傳 `"hybrid"` | `"rule"` | `"pending"`
+
+### 測試集（8 題，準確率 100%）
+| 案例 | 預期 | 說明 |
+|------|------|------|
+| 工廠違法排放廢水遭環保署開罰 | 負向 | 規則+BERT 均負向 |
+| 空氣品質改善歷史新低 | 正向 | 規則+BERT 均正向 |
+| 修正發布水污染防治措施 | 中立 | BERT 弱正向+規則靜默 → 保守中立 |
+| 碳費費率審議說明 | 中立 | 同上，行政公告 |
+| 毒氣外洩釀2死工廠強制停工 | 負向 | BERT 強負向 |
+| 碳費暫不調漲待評估成效 | 中立 | 規則弱負向+BERT 弱正向 → 中立 |
+| 環評通過業者自主減量計畫核准 | 正向 | 規則+BERT 均強正向 |
+| 環管署啟動全國督察違者最高罰2000萬 | 負向 | 補充詞「違者最高罰」觸發規則 |
+
+### 前端顯示
+- Header 右上角指示燈：🤖 BERT+規則 / 📋 規則式 / ⏳ 初始化中
+- `/api/status` 回傳 `analyzer_mode` 欄位
+
+---
+
 ## Git 重要 commit 記錄
 
 | commit | 說明 |
@@ -187,3 +238,4 @@ news_scraper/
 | `feat(scraper): 關鍵字與查詢完全連動` | 動態建構 Perplexity/RSS 查詢 |
 | `feat(reporter_moenv): 新增仿環境部格式輿情報告產生器` | reporter_moenv.py 初版 |
 | `feat(reporter_moenv): 議題分群改為依當前關鍵字動態產生` | commit 3455792，動態 AI 分群 |
+| `feat(analyzer): 新增方案三 BERT+規則混合情緒分析引擎` | commit e45a23d，analyzer_hybrid.py |
