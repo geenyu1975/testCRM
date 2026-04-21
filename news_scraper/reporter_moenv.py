@@ -7,59 +7,157 @@ MOENV-style Intelligence Report Generator
   → 新聞條列
   → 新聞輿情重點（AI 生成）
   → 各方表示內容（AI 生成）
-  → 處理建議（AI 生成）
+
+議題分群：每次產生報告時，先以 Perplexity 把「當前關鍵字」動態分群，
+再依分群結果聚類文章，確保關鍵字有增修時報告自動反映。
 """
 
+import json
+import re
 import time
 from datetime import datetime
 
 ISSUER = "環境資訊科技司"
 
-# ── 議題群組定義（關鍵字 → 議題） ────────────────────────────────────────────
-# 文章依命中的第一個符合群組歸類，避免重複出現
 
-TOPIC_GROUPS = [
-    ("碳費與淨零排碳", [
-        "碳費", "碳排放", "淨零", "淨零人才", "能源轉型", "氣候變遷", "氣候變遷署",
-    ]),
-    ("空氣品質管理", [
-        "空污", "空氣品質", "PM2.5", "大氣監測司",
-    ]),
-    ("廢棄物與資源循環", [
-        "資源回收", "廢棄物清理", "區域垃圾", "非法棄置", "資源循環署",
-    ]),
-    ("環境影響評估", [
-        "環評",
-    ]),
-    ("生態保護與水質", [
-        "生態保護", "水質保護司",
-    ]),
-    ("化學物質安全", [
-        "化學物質", "化學物質管理署",
-    ]),
-    ("環境部綜合政策", [
-        "環境部", "環境管理署", "環境保護司", "環境資訊科司",
-        "國家環境研究院", "環境監測", "環境設施",
-    ]),
-]
+# ── 動態議題分群 ──────────────────────────────────────────────────────────────
+
+_GROUPING_SYSTEM = (
+    "你是政府環境政策分析師。"
+    "請將給定的環境新聞關鍵字分組為適合輿情報告的議題群組，只回傳 JSON，不要任何說明文字。"
+)
+
+_GROUPING_TEMPLATE = """\
+以下是環境新聞爬梳關鍵字（共 {n} 個）：
+{kw_list}
+
+請將這些關鍵字分組為 4-7 個邏輯議題群組，適合用於政府環境輿情報告。
+規則：
+1. 每個關鍵字只能出現在一個群組
+2. 所有關鍵字都必須被分配到某個群組
+3. 議題群組名稱使用 4-12 個繁體中文字，清楚反映群組內容
+4. 語意相近的關鍵字歸入同一群組
+
+只回傳以下格式的純 JSON 陣列：
+[
+  {{"name": "議題群組名稱", "keywords": ["關鍵字A", "關鍵字B"]}},
+  ...
+]"""
+
+
+def _build_dynamic_topic_groups(
+    keywords: list[str], client
+) -> list[tuple[str, list[str]]] | None:
+    """
+    呼叫 Perplexity 將當前關鍵字動態分群。
+    成功時回傳 list[(group_name, [keywords])]；失敗時回傳 None。
+    """
+    prompt = _GROUPING_TEMPLATE.format(
+        n=len(keywords),
+        kw_list="\n".join(f"- {kw}" for kw in keywords),
+    )
+    try:
+        response = client.chat.completions.create(
+            model="sonar",
+            messages=[
+                {"role": "system", "content": _GROUPING_SYSTEM},
+                {"role": "user",   "content": prompt},
+            ],
+            temperature=0.2,
+        )
+        raw = (response.choices[0].message.content or "").strip()
+
+        # 移除可能的 markdown 圍欄
+        raw = re.sub(r"```(?:json)?\s*", "", raw).strip().rstrip("`").strip()
+        start, end = raw.find("["), raw.rfind("]")
+        if start == -1 or end == -1:
+            raise ValueError("回應中找不到 JSON 陣列")
+
+        groups_data = json.loads(raw[start : end + 1])
+        result = [
+            (g["name"], [kw for kw in g["keywords"] if kw in keywords])
+            for g in groups_data
+            if g.get("name") and g.get("keywords")
+        ]
+
+        # 確保沒有關鍵字遺漏（補入「其他」群組）
+        assigned = {kw for _, kws in result for kw in kws}
+        missing  = [kw for kw in keywords if kw not in assigned]
+        if missing:
+            result.append(("其他環境議題", missing))
+
+        return result
+
+    except Exception as e:
+        print(f"[reporter_moenv] 動態分群失敗，將使用備用分群：{e}")
+        return None
+
+
+def _fallback_topic_groups(keywords: list[str]) -> list[tuple[str, list[str]]]:
+    """
+    無法呼叫 AI 時的備用分群：依預設語意字典歸類，
+    無法歸類的關鍵字統一放入「其他環境議題」。
+    """
+    SEED: dict[str, str] = {
+        # 碳費/淨零
+        "碳費": "碳費與淨零排碳", "碳排放": "碳費與淨零排碳",
+        "淨零": "碳費與淨零排碳", "淨零人才": "碳費與淨零排碳",
+        "能源轉型": "碳費與淨零排碳", "氣候變遷": "碳費與淨零排碳",
+        "氣候變遷署": "碳費與淨零排碳",
+        # 空氣品質
+        "空污": "空氣品質管理", "空氣品質": "空氣品質管理",
+        "PM2.5": "空氣品質管理", "大氣監測司": "空氣品質管理",
+        # 廢棄物
+        "資源回收": "廢棄物與資源循環", "廢棄物清理": "廢棄物與資源循環",
+        "區域垃圾": "廢棄物與資源循環", "非法棄置": "廢棄物與資源循環",
+        "資源循環署": "廢棄物與資源循環",
+        # 環評
+        "環評": "環境影響評估",
+        # 生態/水質
+        "生態保護": "生態保護與水質", "水質保護司": "生態保護與水質",
+        # 化學物質
+        "化學物質": "化學物質安全", "化學物質管理署": "化學物質安全",
+        # 環境部綜合
+        "環境部": "環境部綜合政策", "環境管理署": "環境部綜合政策",
+        "環境保護司": "環境部綜合政策", "環境資訊科司": "環境部綜合政策",
+        "國家環境研究院": "環境部綜合政策", "環境監測": "環境部綜合政策",
+        "環境設施": "環境部綜合政策",
+    }
+
+    bucket: dict[str, list[str]] = {}
+    others: list[str] = []
+
+    for kw in keywords:
+        group = SEED.get(kw)
+        if group:
+            bucket.setdefault(group, []).append(kw)
+        else:
+            others.append(kw)
+
+    result = list(bucket.items())
+    if others:
+        result.append(("其他環境議題", others))
+    return result
 
 
 # ── 文章聚類 ──────────────────────────────────────────────────────────────────
 
-def _cluster_articles(analyzed: list) -> list[dict]:
+def _cluster_articles(
+    analyzed: list,
+    topic_groups: list[tuple[str, list[str]]],
+) -> list[dict]:
     """
     將分析結果依議題群組分類。
     每篇文章只歸入第一個符合的群組，未命中者歸入「其他環境議題」。
-    回傳非空群組列表（含文章數）。
+    回傳非空群組列表。
     """
-    # 建立關鍵字 → 群組索引的查找表
     kw_to_group: dict[str, int] = {}
-    for gi, (_, kws) in enumerate(TOPIC_GROUPS):
+    for gi, (_, kws) in enumerate(topic_groups):
         for kw in kws:
             kw_to_group[kw] = gi
 
     groups: list[dict] = [
-        {"name": gname, "articles": []} for gname, _ in TOPIC_GROUPS
+        {"name": gname, "articles": []} for gname, _ in topic_groups
     ]
     others: dict = {"name": "其他環境議題", "articles": []}
     assigned: set[int] = set()
@@ -90,13 +188,13 @@ def _cluster_articles(analyzed: list) -> list[dict]:
 
 # ── Perplexity 敘事生成 ───────────────────────────────────────────────────────
 
-_SYSTEM_PROMPT = (
+_NARRATIVE_SYSTEM = (
     f"你是環境部{ISSUER}的資深輿情分析師，負責每日輿情報告撰寫。"
     "請僅根據使用者提供的新聞清單進行分析與撰寫，不需要搜尋額外資訊。"
     "所有內容使用繁體中文，語氣正式、客觀。"
 )
 
-_USER_TEMPLATE = """\
+_NARRATIVE_TEMPLATE = """\
 報告日期：{date}
 議題主題：{topic}
 本議題共 {count} 則相關報導：
@@ -113,9 +211,10 @@ _USER_TEMPLATE = """\
 **[具體角色名稱]表示：**「以第一人稱呈現的引言內容。」"""
 
 
-def _call_perplexity(topic_name: str, articles: list, date_str: str, client) -> dict:
-    """呼叫 Perplexity 為單一議題生成三段敘事，回傳 dict。"""
-
+def _call_perplexity_narrative(
+    topic_name: str, articles: list, date_str: str, client
+) -> dict:
+    """呼叫 Perplexity 為單一議題生成兩段敘事，回傳 dict。"""
     news_list_lines = []
     for i, (article, sentiment) in enumerate(articles, 1):
         icon = {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(sentiment.label, "")
@@ -124,25 +223,23 @@ def _call_perplexity(topic_name: str, articles: list, date_str: str, client) -> 
             line += f"\n   摘要：{article.summary[:180]}"
         news_list_lines.append(line)
 
-    prompt = _USER_TEMPLATE.format(
+    prompt = _NARRATIVE_TEMPLATE.format(
         date=date_str,
         topic=topic_name,
         count=len(articles),
         news_list="\n\n".join(news_list_lines),
-        issuer=ISSUER,
     )
 
     try:
         response = client.chat.completions.create(
             model="sonar",
             messages=[
-                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "system", "content": _NARRATIVE_SYSTEM},
                 {"role": "user",   "content": prompt},
             ],
             temperature=0.4,
         )
-        raw = (response.choices[0].message.content or "").strip()
-
+        raw   = (response.choices[0].message.content or "").strip()
         parts = raw.split("===")
         return {
             "summary": parts[0].strip() if len(parts) > 0 else "",
@@ -150,7 +247,7 @@ def _call_perplexity(topic_name: str, articles: list, date_str: str, client) -> 
         }
 
     except Exception as e:
-        print(f"[reporter_moenv] Perplexity error for '{topic_name}': {e}")
+        print(f"[reporter_moenv] Perplexity 敘事失敗 '{topic_name}': {e}")
         return {
             "summary": f"（共 {len(articles)} 則報導，敘事生成失敗：{e}）",
             "quotes":  "",
@@ -165,12 +262,8 @@ def _render_topic_md(idx: int, topic: dict, narrative: dict) -> str:
     articles = topic["articles"]
     count    = len(articles)
 
-    lines = [
-        f"## 議題{idx}：{name}，輿情 {count} 則",
-        "",
-    ]
+    lines = [f"## 議題{idx}：{name}，輿情 {count} 則", ""]
 
-    # 新聞條列
     for article, sentiment in articles:
         icon = {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(sentiment.label, "")
         src  = f"（{article.source}）" if article.source else ""
@@ -179,23 +272,11 @@ def _render_topic_md(idx: int, topic: dict, narrative: dict) -> str:
 
     lines += ["", "---", ""]
 
-    # 新聞輿情重點
     if narrative["summary"]:
-        lines += [
-            "### 新聞輿情重點",
-            "",
-            narrative["summary"],
-            "",
-        ]
+        lines += ["### 新聞輿情重點", "", narrative["summary"], ""]
 
-    # 各方表示內容
     if narrative["quotes"]:
-        lines += [
-            "### 各方表示內容",
-            "",
-            narrative["quotes"],
-            "",
-        ]
+        lines += ["### 各方表示內容", "", narrative["quotes"], ""]
 
     return "\n".join(lines)
 
@@ -211,19 +292,24 @@ def generate_moenv_report(
     """
     生成仿環境部格式的輿情報告（Markdown 字串）。
 
+    流程：
+    1. 讀取 config.json 當前關鍵字
+    2. 以 Perplexity 動態分群（失敗則用備用字典）
+    3. 依分群結果聚類文章
+    4. 逐議題呼叫 Perplexity 生成敘事
+
     Parameters
     ----------
     analyzed    : batch_analyze() 的回傳值 list[(article, SentimentResult)]
-    date_label  : 顯示在標題的日期字串，如 "2026-04-21" 或 "2026-04-17 ～ 2026-04-21"
+    date_label  : 顯示在標題的日期字串
     api_key     : Perplexity API Key（None 則嘗試從 .env 載入）
     progress_cb : 選填 callable(msg: str)，供 SSE 回呼進度
     """
-    from scraper import _load_api_key
+    from scraper import _load_api_key, get_keywords
 
     if api_key is None:
         api_key = _load_api_key()
 
-    # 初始化 Perplexity client
     client = None
     if api_key:
         try:
@@ -237,10 +323,29 @@ def generate_moenv_report(
         if progress_cb:
             progress_cb(msg)
 
-    clusters = _cluster_articles(analyzed)
-    _log(f"文章分群完成，共 {len(clusters)} 個議題")
+    # ── Step 1：取得當前關鍵字 ────────────────────────────────────────────────
+    keywords = get_keywords()
+    _log(f"讀取關鍵字：{len(keywords)} 個")
 
-    # ── 報告標頭 ──────────────────────────────────────────────────────────────
+    # ── Step 2：動態分群 ──────────────────────────────────────────────────────
+    topic_groups = None
+    if client:
+        _log("以 AI 動態分析關鍵字議題群組...")
+        topic_groups = _build_dynamic_topic_groups(keywords, client)
+        if topic_groups:
+            _log(f"AI 分群完成：{len(topic_groups)} 個議題群組 "
+                 f"（{', '.join(n for n, _ in topic_groups)}）")
+            time.sleep(0.5)
+
+    if topic_groups is None:
+        topic_groups = _fallback_topic_groups(keywords)
+        _log(f"使用備用分群：{len(topic_groups)} 個議題群組")
+
+    # ── Step 3：文章聚類 ──────────────────────────────────────────────────────
+    clusters = _cluster_articles(analyzed, topic_groups)
+    _log(f"文章分群完成，有報導的議題：{len(clusters)} 個")
+
+    # ── Step 4：報告標頭 ──────────────────────────────────────────────────────
     today_str = datetime.now().strftime("%Y-%m-%d")
     lines = [
         f"# {date_label} 環境部輿情報告",
@@ -251,20 +356,19 @@ def generate_moenv_report(
         "",
     ]
 
-    # ── 各議題 ────────────────────────────────────────────────────────────────
+    # ── Step 5：各議題敘事生成 ────────────────────────────────────────────────
     for idx, topic in enumerate(clusters, 1):
         _log(f"生成議題 {idx}/{len(clusters)}：{topic['name']}（{len(topic['articles'])} 則）...")
 
         if client:
-            narrative = _call_perplexity(
+            narrative = _call_perplexity_narrative(
                 topic["name"], topic["articles"], date_label, client
             )
-            time.sleep(1)   # API rate limit
+            time.sleep(1)
         else:
             narrative = {
-                "summary":         "（未設定 PERPLEXITY_API_KEY，無法自動生成輿情摘要，請人工撰寫。）",
-                "quotes":          "",
-                "recommendations": "",
+                "summary": "（未設定 PERPLEXITY_API_KEY，無法自動生成輿情摘要。）",
+                "quotes":  "",
             }
 
         lines.append(_render_topic_md(idx, topic, narrative))
