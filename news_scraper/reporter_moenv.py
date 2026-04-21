@@ -103,17 +103,14 @@ _USER_TEMPLATE = """\
 
 {news_list}
 
-請依序輸出以下三個區塊，區塊之間以單行「===」分隔，不要輸出區塊標題文字本身：
+請依序輸出以下兩個區塊，區塊之間以單行「===」分隔，不要輸出區塊標題文字本身：
 
 第一區塊【新聞輿情重點】
 以150-200字的政府公文語氣，綜合描述這些報導的事件背景、各方動態與輿論趨勢。
 
 第二區塊【各方表示內容】
 整理3-5位利害關係人立場，每條格式固定為：
-**[具體角色名稱]表示：**「以第一人稱呈現的引言內容。」
-
-第三區塊【{issuer}處理建議】
-提出2-3條具體建議，每條以數字序號開頭，格式為「N. 建議對象（如：請某司/某單位）：具體行動說明。」"""
+**[具體角色名稱]表示：**「以第一人稱呈現的引言內容。」"""
 
 
 def _call_perplexity(topic_name: str, articles: list, date_str: str, client) -> dict:
@@ -148,17 +145,15 @@ def _call_perplexity(topic_name: str, articles: list, date_str: str, client) -> 
 
         parts = raw.split("===")
         return {
-            "summary":         parts[0].strip() if len(parts) > 0 else "",
-            "quotes":          parts[1].strip() if len(parts) > 1 else "",
-            "recommendations": parts[2].strip() if len(parts) > 2 else "",
+            "summary": parts[0].strip() if len(parts) > 0 else "",
+            "quotes":  parts[1].strip() if len(parts) > 1 else "",
         }
 
     except Exception as e:
         print(f"[reporter_moenv] Perplexity error for '{topic_name}': {e}")
         return {
-            "summary":         f"（共 {len(articles)} 則報導，敘事生成失敗：{e}）",
-            "quotes":          "",
-            "recommendations": "",
+            "summary": f"（共 {len(articles)} 則報導，敘事生成失敗：{e}）",
+            "quotes":  "",
         }
 
 
@@ -201,15 +196,6 @@ def _render_topic_md(idx: int, topic: dict, narrative: dict) -> str:
             narrative["quotes"],
             "",
         ]
-
-    # 處理建議（引用方塊底色）
-    if narrative["recommendations"]:
-        lines.append(f"> **【{ISSUER}處理建議】**  ")
-        for rec in narrative["recommendations"].split("\n"):
-            rec = rec.strip()
-            if rec:
-                lines.append(f"> {rec}  ")
-        lines.append("")
 
     return "\n".join(lines)
 
