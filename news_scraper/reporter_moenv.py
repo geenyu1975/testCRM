@@ -16,6 +16,29 @@ import json
 import re
 import time
 from datetime import datetime
+from typing import Callable, TypeVar
+
+_T = TypeVar("_T")
+
+
+def _with_retry(fn: Callable[[], _T], max_retries: int = 2, base_delay: float = 3.0) -> _T:
+    """
+    執行 fn()，遇到例外時最多重試 max_retries 次。
+    每次重試延遲 base_delay × retry_count 秒（指數退避）。
+    全部失敗後拋出最後一個例外。
+    """
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as e:
+            last_exc = e
+            if attempt < max_retries:
+                wait = base_delay * (attempt + 1)
+                print(f"[reporter_moenv] 連線失敗（{type(e).__name__}: {e}），"
+                      f"{wait:.0f} 秒後重試（{attempt + 1}/{max_retries}）...")
+                time.sleep(wait)
+    raise last_exc
 
 ISSUER = "環境資訊科技司"
 
@@ -57,14 +80,17 @@ def _build_dynamic_topic_groups(
         kw_list="\n".join(f"- {kw}" for kw in keywords),
     )
     try:
-        response = client.chat.completions.create(
-            model="sonar",
-            messages=[
-                {"role": "system", "content": _GROUPING_SYSTEM},
-                {"role": "user",   "content": prompt},
-            ],
-            temperature=0.2,
-        )
+        def _call():
+            return client.chat.completions.create(
+                model="sonar",
+                messages=[
+                    {"role": "system", "content": _GROUPING_SYSTEM},
+                    {"role": "user",   "content": prompt},
+                ],
+                temperature=0.2,
+            )
+
+        response = _with_retry(_call)
         raw = (response.choices[0].message.content or "").strip()
 
         # 移除可能的 markdown 圍欄
@@ -89,7 +115,7 @@ def _build_dynamic_topic_groups(
         return result
 
     except Exception as e:
-        print(f"[reporter_moenv] 動態分群失敗，將使用備用分群：{e}")
+        print(f"[reporter_moenv] 動態分群失敗，將使用備用分群：{type(e).__name__}: {e}")
         return None
 
 
@@ -231,14 +257,17 @@ def _call_perplexity_narrative(
     )
 
     try:
-        response = client.chat.completions.create(
-            model="sonar",
-            messages=[
-                {"role": "system", "content": _NARRATIVE_SYSTEM},
-                {"role": "user",   "content": prompt},
-            ],
-            temperature=0.4,
-        )
+        def _call():
+            return client.chat.completions.create(
+                model="sonar",
+                messages=[
+                    {"role": "system", "content": _NARRATIVE_SYSTEM},
+                    {"role": "user",   "content": prompt},
+                ],
+                temperature=0.4,
+            )
+
+        response = _with_retry(_call)
         raw   = (response.choices[0].message.content or "").strip()
         parts = raw.split("===")
         return {
@@ -247,9 +276,9 @@ def _call_perplexity_narrative(
         }
 
     except Exception as e:
-        print(f"[reporter_moenv] Perplexity 敘事失敗 '{topic_name}': {e}")
+        print(f"[reporter_moenv] Perplexity 敘事失敗 '{topic_name}': {type(e).__name__}: {e}")
         return {
-            "summary": f"（共 {len(articles)} 則報導，敘事生成失敗：{e}）",
+            "summary": f"（共 {len(articles)} 則報導，敘事生成失敗：{type(e).__name__}: {e}）",
             "quotes":  "",
         }
 
@@ -314,7 +343,11 @@ def generate_moenv_report(
     if api_key:
         try:
             from openai import OpenAI
-            client = OpenAI(api_key=api_key, base_url="https://api.perplexity.ai")
+            client = OpenAI(
+                api_key=api_key,
+                base_url="https://api.perplexity.ai",
+                timeout=60.0,   # 明確設定 60 秒 timeout，避免無限等待
+            )
         except ImportError:
             pass
 
