@@ -13,20 +13,22 @@ python main.py            # 單次爬梳（不啟動 server 時用）
 ## 檔案結構
 ```
 news_scraper/
-├── server.py       # FastAPI 後端（主入口，port 8000）
-├── main.py         # 爬梳流程主程式（scrape→filter→dedup→analyze→report）
-├── scraper.py      # 新聞爬取（Perplexity AI + Google News RSS）
-├── analyzer.py     # 情緒分析引擎（方案一：強化規則式）
-├── reporter.py     # Markdown 報告產生器
-├── config.json     # 使用者設定的關鍵字（由前端介面寫入）
-├── .env            # PERPLEXITY_API_KEY（不納入 git）
+├── server.py           # FastAPI 後端（主入口，port 8000）
+├── main.py             # 爬梳流程主程式（scrape→filter→dedup→analyze→report）
+├── scraper.py          # 新聞爬取（Perplexity AI + Google News RSS）
+├── analyzer.py         # 情緒分析引擎（方案一：強化規則式）
+├── reporter.py         # Markdown 報告產生器（每日爬梳用）
+├── reporter_moenv.py   # 仿環境部格式輿情報告產生器（2026-04-21 新增）
+├── config.json         # 使用者設定的關鍵字（由前端介面寫入）
+├── .env                # PERPLEXITY_API_KEY（不納入 git）
 ├── static/
-│   └── index.html  # Alpine.js + Tailwind 前端介面
-├── runs/           # 每次爬梳原始資料（不納入 git）
+│   └── index.html      # Alpine.js + Tailwind 前端介面
+├── runs/               # 每次爬梳原始資料（不納入 git）
 │   ├── YYYY-MM-DD_HHMMSS.json        # 文章列表
 │   └── YYYY-MM-DD_HHMMSS_meta.json   # 統計摘要
-└── reports/        # Markdown 報告（不納入 git）
-    └── YYYY-MM-DD_HHMMSS_report.md
+└── reports/            # Markdown 報告（不納入 git）
+    ├── YYYY-MM-DD_HHMMSS_report.md
+    └── YYYY-MM-DD_to_YYYY-MM-DD_moenv_report.md
 ```
 
 ## GitHub
@@ -101,6 +103,48 @@ news_scraper/
 | `GET /api/reports` | 列出所有歷史爬梳 meta |
 | `GET /api/reports/{timestamp}` | 讀取指定報告 Markdown |
 | `GET /api/overview?start=&end=` | 跨日期範圍輿情總覽 |
+| `GET /api/moenv-report?start=&end=` | SSE 串流，生成仿環境部格式輿情報告（2026-04-21 新增）|
+
+### SSE 通訊協定（moenv-report）
+- 進度訊息：`data: 文字說明\n\n`
+- 錯誤：`data: __ERROR__\n\n`
+- 完成：`data: __REPORT__:{base64編碼的Markdown}\n\n`
+- 前端以 `atob()` 解碼 base64，用 marked.js 渲染
+
+### 共用輔助函式
+- **`_load_articles_for_range(start_date, end_date)`**：讀取指定日期範圍內所有 runs/ JSON，去重後回傳 `(news_objs, period_label)`；被 `/api/overview` 與 `/api/moenv-report` 共用
+
+---
+
+## 仿環境部格式輿情報告（reporter_moenv.py）— 2026-04-21 新增
+
+### 報告結構（每個議題）
+```
+## 議題N：{議題名稱}，輿情 N 則
+🟢/⬜/🔴 [新聞標題](URL)（來源）   ← 逐條列出
+---
+### 新聞輿情重點         ← Perplexity 生成，150-200字
+### 各方表示內容         ← Perplexity 生成，3-5位利害關係人引言
+```
+
+### 流程（generate_moenv_report）
+1. `get_keywords()` 讀取 config.json 當前關鍵字
+2. `_build_dynamic_topic_groups(keywords, client)` → 呼叫 Perplexity 動態分群（4-7 組）
+3. 失敗時改用 `_fallback_topic_groups(keywords)`（語意字典備用）
+4. `_cluster_articles(analyzed, topic_groups)` → 依關鍵字命中分群，未命中歸入「其他環境議題」
+5. 逐議題呼叫 `_call_perplexity_narrative()` 生成兩段敘事，以 `===` 分隔
+
+### 動態議題分群（2026-04-21 實作）
+- **目的**：關鍵字有增修時，報告議題自動反映，不再依賴硬寫分群
+- **AI 分群**：`_build_dynamic_topic_groups()` 送出關鍵字清單給 Perplexity，要求回傳 JSON 陣列；確保所有關鍵字都被分配
+- **備用分群**：`_fallback_topic_groups()` 以 SEED 字典做語意映射，未知關鍵字 → 「其他環境議題」
+- **不含「處理建議」區塊**（依使用者需求刪除）
+
+### 報告標頭
+```
+# {date_label} 環境部輿情報告
+> **環境資訊科技司**　｜　製作日期：YYYY-MM-DD
+```
 
 ---
 
@@ -109,8 +153,15 @@ news_scraper/
 - 四大區塊：
   1. **執行爬梳**：按鈕觸發 SSE，即時顯示 log，完成後自動重整報告列表
   2. **關鍵字設定**：標籤顯示 + 編輯模式（新增/刪除標籤）+ 儲存/取消
-  3. **定期輿情總覽**：日期範圍選擇（預設近 7 天），產出跨期 Markdown 報告
+  3. **定期輿情總覽**：日期範圍選擇（**預設為系統當日**），可產出跨期 Markdown 報告，或點「📄 產生輿情報告」生成仿環境部格式報告
   4. **歷史爬梳紀錄**：列出所有 meta，點擊查看 Modal 報告
+
+### 仿環境部報告前端（2026-04-21 新增）
+- 「📄 產生輿情報告」amber 按鈕：觸發 `/api/moenv-report` SSE
+- 進度 log 方塊：即時顯示生成步驟（分群、議題生成等）
+- 完成後彈出綠色標頭 Modal，顯示完整報告（marked.js 渲染）
+- **列印功能**：`printMoenvReport()` 開新視窗，套用列印樣式，觸發 `window.print()`
+- Alpine.js 狀態：`moenvGenerating`, `moenvLogs`, `moenvStatus`, `moenvContent`, `moenvModalOpen`
 
 ---
 
@@ -123,3 +174,16 @@ news_scraper/
 | 爬梳結果只有碳費/環境部 | Perplexity 查詢與 RSS 來源為硬寫常數 | 改為動態根據 config.json 建構 |
 | filter_today 回傳 0 篇 | 原本只取當天，新聞常有 2～3 天延遲 | 改為 48 小時滾動視窗 |
 | Windows 中文 encoding 錯誤 | cp950 無法顯示 ✓/✗ | `io.TextIOWrapper(stdout.buffer, encoding='utf-8')` |
+| 標題加重忽略 DIMINISHERS | 標題 bonus 計算用命中數（len(hits)×2），DIMINISHERS 乘數無效 | 改為分數加權：`pos_title_bonus = (phrase_score + kw_score) × 2` |
+| `暫不` 自我削弱 | 同時列入 DIMINISHERS 和 NEGATIVE_KEYWORDS，分析時自乘 ×0.5 | 僅保留於 NEGATIVE_KEYWORDS，從 DIMINISHERS 移除 |
+| 輿情報告議題分群固定不變 | TOPIC_GROUPS 為硬寫常數，關鍵字異動不反映 | 改為動態 AI 分群（reporter_moenv.py） |
+
+---
+
+## Git 重要 commit 記錄
+
+| commit | 說明 |
+|--------|------|
+| `feat(scraper): 關鍵字與查詢完全連動` | 動態建構 Perplexity/RSS 查詢 |
+| `feat(reporter_moenv): 新增仿環境部格式輿情報告產生器` | reporter_moenv.py 初版 |
+| `feat(reporter_moenv): 議題分群改為依當前關鍵字動態產生` | commit 3455792，動態 AI 分群 |

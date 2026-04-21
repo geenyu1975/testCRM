@@ -53,7 +53,13 @@ async def status():
                 last_run = meta.get("datetime")
             except Exception:
                 pass
-    return {"last_run": last_run, "busy": _scrape_lock.locked()}
+    # 回傳分析器模式（不觸發 BERT 載入）
+    try:
+        from analyzer_hybrid import get_analyzer_mode
+        analyzer_mode = get_analyzer_mode()
+    except ImportError:
+        analyzer_mode = "rule"
+    return {"last_run": last_run, "busy": _scrape_lock.locked(), "analyzer_mode": analyzer_mode}
 
 
 # ── Scrape (SSE) ──────────────────────────────────────────────────────────────
@@ -204,7 +210,10 @@ async def get_overview(
     period_label = start if start == end else f"{start} ～ {end}"
 
     from scraper import NewsArticle
-    from analyzer import batch_analyze
+    try:
+        from analyzer_hybrid import batch_analyze
+    except ImportError:
+        from analyzer import batch_analyze
     from reporter import _thermometer_bar, _top_negative_summary, _sentiment_icon
 
     news_objs = [
@@ -353,7 +362,10 @@ async def moenv_report_sse(
 
     async def event_stream():
         import asyncio
-        from analyzer import batch_analyze
+        try:
+            from analyzer_hybrid import batch_analyze
+        except ImportError:
+            from analyzer import batch_analyze
         from reporter_moenv import generate_moenv_report
 
         queue: asyncio.Queue = asyncio.Queue()

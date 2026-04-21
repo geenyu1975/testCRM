@@ -39,7 +39,18 @@
         <p class="text-green-300 text-xs mt-0.5"
            x-text="lastRun ? '最後爬梳：' + lastRun : '尚無執行紀錄'"></p>
       </div>
-      <span x-show="busy" class="text-xs text-green-200 animate-pulse font-medium">● 執行中</span>
+      <div class="flex items-center gap-3">
+        <!-- 分析引擎模式指示 -->
+        <span x-show="analyzerMode === 'hybrid'"
+              class="text-xs bg-green-700 border border-green-500 text-green-100 px-2 py-0.5 rounded-full font-medium"
+              title="方案三：BERT 語境理解 + 規則領域修正">🤖 BERT+規則</span>
+        <span x-show="analyzerMode === 'rule'"
+              class="text-xs bg-green-900 border border-green-700 text-green-300 px-2 py-0.5 rounded-full font-medium"
+              title="方案一：純規則式情緒分析">📋 規則式</span>
+        <span x-show="analyzerMode === 'pending'"
+              class="text-xs text-green-400 font-medium">⏳ 初始化中</span>
+        <span x-show="busy" class="text-xs text-green-200 animate-pulse font-medium">● 執行中</span>
+      </div>
     </div>
   </header>
 
@@ -308,6 +319,7 @@
         // Header
         lastRun: null,
         busy: false,
+        analyzerMode: 'pending',  // 'hybrid' | 'rule' | 'pending'
 
         // Scrape
         scraping: false,
@@ -356,8 +368,9 @@
         async loadStatus() {
           try {
             const d = await fetch('/api/status').then(r => r.json());
-            this.lastRun = d.last_run;
-            this.busy    = d.busy;
+            this.lastRun      = d.last_run;
+            this.busy         = d.busy;
+            this.analyzerMode = d.analyzer_mode ?? 'pending';
           } catch (_) {}
         },
 

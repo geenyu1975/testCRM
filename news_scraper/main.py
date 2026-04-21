@@ -9,8 +9,14 @@ from datetime import datetime
 from pathlib import Path
 
 from scraper import scrape_all, filter_today, NewsArticle
-from analyzer import batch_analyze
 from reporter import generate_report
+
+# 優先使用混合式分析引擎（方案三：BERT + 規則），
+# 檔案不存在時退回純規則式（方案一）。
+try:
+    from analyzer_hybrid import batch_analyze
+except ImportError:
+    from analyzer import batch_analyze
 
 RUNS_DIR = Path(__file__).parent / "runs"
 REPORTS_DIR = Path(__file__).parent / "reports"
