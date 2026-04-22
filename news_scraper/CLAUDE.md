@@ -13,20 +13,22 @@ python main.py            # 單次爬梳（不啟動 server 時用）
 ## 檔案結構
 ```
 news_scraper/
-├── server.py           # FastAPI 後端（主入口，port 8000）
-├── main.py             # 爬梳流程主程式（scrape→filter→dedup→analyze→report）
-├── scraper.py          # 新聞爬取（Perplexity AI + Google News RSS）
-├── analyzer.py         # 情緒分析引擎（方案一：強化規則式）
-├── reporter.py         # Markdown 報告產生器（每日爬梳用）
-├── reporter_moenv.py   # 仿環境部格式輿情報告產生器（2026-04-21 新增）
-├── config.json         # 使用者設定的關鍵字（由前端介面寫入）
-├── .env                # PERPLEXITY_API_KEY（不納入 git）
+├── server.py             # FastAPI 後端（主入口，port 8000）
+├── main.py               # 爬梳流程主程式（scrape→filter→dedup→analyze→report）
+├── scraper.py            # 新聞爬取（Perplexity AI + Google News RSS）
+├── analyzer.py           # 情緒分析引擎（方案一：強化規則式）
+├── analyzer_hybrid.py    # 情緒分析引擎（方案三：BERT+規則混合，2026-04-22 新增）
+├── reporter.py           # Markdown 報告產生器（每日爬梳用）
+├── reporter_moenv.py     # 仿環境部格式輿情報告產生器（2026-04-21 新增）
+├── config.json           # 使用者設定的關鍵字（由前端介面寫入，目前 60 個）
+├── .env                  # PERPLEXITY_API_KEY（不納入 git）
+├── 操作說明.docx          # 前台介面操作說明文件（2026-04-22 新增）
 ├── static/
-│   └── index.html      # Alpine.js + Tailwind 前端介面
-├── runs/               # 每次爬梳原始資料（不納入 git）
+│   └── index.html        # Alpine.js + Tailwind 前端介面
+├── runs/                 # 每次爬梳原始資料（不納入 git）
 │   ├── YYYY-MM-DD_HHMMSS.json        # 文章列表
 │   └── YYYY-MM-DD_HHMMSS_meta.json   # 統計摘要
-└── reports/            # Markdown 報告（不納入 git）
+└── reports/              # Markdown 報告（不納入 git）
     ├── YYYY-MM-DD_HHMMSS_report.md
     └── YYYY-MM-DD_to_YYYY-MM-DD_moenv_report.md
 ```
@@ -177,6 +179,8 @@ news_scraper/
 | 標題加重忽略 DIMINISHERS | 標題 bonus 計算用命中數（len(hits)×2），DIMINISHERS 乘數無效 | 改為分數加權：`pos_title_bonus = (phrase_score + kw_score) × 2` |
 | `暫不` 自我削弱 | 同時列入 DIMINISHERS 和 NEGATIVE_KEYWORDS，分析時自乘 ×0.5 | 僅保留於 NEGATIVE_KEYWORDS，從 DIMINISHERS 移除 |
 | 輿情報告議題分群固定不變 | TOPIC_GROUPS 為硬寫常數，關鍵字異動不反映 | 改為動態 AI 分群（reporter_moenv.py） |
+| Perplexity API 單次失敗即放棄 | 無重試機制，Connection error 直接跳過 | 加入 `_with_retry()`，最多重試 2 次（間隔 3/6 秒） |
+| 瀏覽器 console 出現大量 404 | 瀏覽器自動請求 `/favicon.ico`，系統未提供 | 在 HTML `<head>` 加入 SVG data URI 內嵌圖示 |
 
 ---
 
@@ -231,6 +235,72 @@ news_scraper/
 
 ---
 
+---
+
+## 對外部署（ngrok）— 2026-04-22
+
+### 啟動方式
+```bash
+# 1. 啟動後端
+python server.py
+
+# 2. 另開終端機啟動 ngrok（已設定 authtoken）
+%USERPROFILE%\ngrok\ngrok.exe http 8000
+
+# 3. 查詢公開網址
+# 開啟 http://localhost:4040 或查看 ngrok 視窗
+```
+
+### 說明
+- ngrok 執行檔位置：`%USERPROFILE%\ngrok\ngrok.exe`
+- authtoken 已儲存至：`%LOCALAPPDATA%\ngrok\ngrok.yml`
+- 免費版每次重啟 ngrok 網址會改變，需重新分享
+- 目前網址（2026-04-22）：`https://submarine-islamic-scam.ngrok-free.app`
+
+### 外部使用者注意
+- 首次連線會看到 ngrok 警告頁，點「Visit Site」繼續
+- 可透過 http://localhost:4040 監控所有連線請求
+
+---
+
+## 爬梳關鍵字（config.json）— 目前 60 個（2026-04-22 更新）
+
+### 關鍵字分類
+| 類別 | 關鍵字 |
+|------|--------|
+| 環境部機關 | 環境部、彭啓明、氣候變遷署、化學物質管理署、資源循環署、環境管理署、國家環境研究院、環境資訊科司、水質保護司、大氣監測司、環境保護司 |
+| 碳費/淨零 | 碳費、碳排放、淨零、淨零人才、能源轉型、氣候變遷 |
+| 空氣品質 | 空污、空氣品質、PM2.5 |
+| 能源/核能 | 核能、核三、核安會、核電重啟、非核家園、能源安全、綠電、耗電、用電量 |
+| 台積電/產業 | 台積電、楠梓 |
+| 廢棄物 | 非法棄置、資源回收、區域垃圾、廢棄物清理、環境設施、焚化爐、戴奧辛、廚餘、石棉、廢鋰電池 |
+| 環評/政策 | 環評、限塑 |
+| 生態/水質 | 生態保護、登革熱 |
+| 化學物質 | 化學物質 |
+| 氣候調適 | 氣候調適、熱傷害、都市林、植樹 |
+| 政治人物 | 賴清德、蕭美琴、環團、世界地球日 |
+| 永續 | 永續、地球解方、資源循環推動法、再生資源、環境教育、環境監測 |
+
+### 關鍵字新增歷程
+- 初版：29 個（環境部核心機關 + 基本議題）
+- 2026-04-22 第一批：+16 個（台積電/能源/政治人物）→ 45 個
+- 2026-04-22 第二批：+15 個（彭啓明/焚化爐/核三/氣候調適等）→ 60 個
+
+---
+
+## Perplexity API 重試機制（reporter_moenv.py）— 2026-04-22
+
+### _with_retry() 函式
+```python
+def _with_retry(fn, max_retries=2, base_delay=3.0):
+    """連線失敗最多重試 max_retries 次，間隔 base_delay × attempt 秒"""
+```
+- 動態分群呼叫與敘事生成呼叫均套用
+- OpenAI client 加入 `timeout=60.0` 秒
+- 錯誤訊息改為 `{type(e).__name__}: {e}` 格式，方便診斷
+
+---
+
 ## Git 重要 commit 記錄
 
 | commit | 說明 |
@@ -239,3 +309,4 @@ news_scraper/
 | `feat(reporter_moenv): 新增仿環境部格式輿情報告產生器` | reporter_moenv.py 初版 |
 | `feat(reporter_moenv): 議題分群改為依當前關鍵字動態產生` | commit 3455792，動態 AI 分群 |
 | `feat(analyzer): 新增方案三 BERT+規則混合情緒分析引擎` | commit e45a23d，analyzer_hybrid.py |
+| `fix(reporter_moenv): 加入 Perplexity API 重試機制與 timeout` | commit 0dec482 |
