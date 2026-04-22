@@ -4,8 +4,9 @@ Each run saves articles to runs/YYYY-MM-DD_HHMMSS.json and
 the report to reports/YYYY-MM-DD_HHMMSS_report.md.
 """
 import json
+import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from scraper import scrape_all, filter_today, NewsArticle
@@ -22,19 +23,31 @@ RUNS_DIR = Path(__file__).parent / "runs"
 REPORTS_DIR = Path(__file__).parent / "reports"
 
 
-def load_today_previous(today: str) -> dict[str, dict]:
-    """Return all articles from today's earlier runs, keyed by normalised URL."""
-    seen: dict[str, dict] = {}
+def load_previous_48h() -> tuple[dict[str, dict], dict[str, dict]]:
+    """Return articles from all runs within the past 48 hours.
+    Returns (url_map, title_map) for fast duplicate lookup."""
+    cutoff = datetime.now() - timedelta(hours=48)
+    url_map: dict[str, dict] = {}
+    title_map: dict[str, dict] = {}
     if not RUNS_DIR.exists():
-        return seen
-    for f in sorted(RUNS_DIR.glob(f"{today}_*.json")):
+        return url_map, title_map
+    for f in sorted(RUNS_DIR.glob("*.json")):
         if "_meta" in f.name:
+            continue
+        try:
+            file_dt = datetime.strptime(f.stem, "%Y-%m-%d_%H%M%S")
+        except ValueError:
+            continue
+        if file_dt < cutoff:
             continue
         for art in json.loads(f.read_text(encoding="utf-8")):
             url = art.get("url", "").strip().rstrip("/")
             if url:
-                seen[url] = art
-    return seen
+                url_map[url] = art
+            title_key = re.sub(r"[\s\W]", "", art.get("title", ""))[:30].lower()
+            if title_key:
+                title_map[title_key] = art
+    return url_map, title_map
 
 
 def save_meta(timestamp: str, new_count: int, updated_count: int,
@@ -75,23 +88,30 @@ def save_run(articles: list[NewsArticle], timestamp: str) -> Path:
 
 
 def cross_run_dedup(
-    articles: list[NewsArticle], previous: dict[str, dict]
+    articles: list[NewsArticle],
+    url_map: dict[str, dict],
+    title_map: dict[str, dict],
 ) -> list[NewsArticle]:
     """
-    Remove articles identical to a previous run's article.
-    If same URL but summary differs → mark is_updated=True and keep.
+    Remove articles already seen in the past 48 hours.
+    - Same URL + same content → skip
+    - Same URL + different summary → mark is_updated=True and keep
+    - Same/similar title (different URL) → skip
     """
     result = []
     for a in articles:
         url_key = a.url.strip().rstrip("/")
-        if url_key and url_key in previous:
-            prev_summary = previous[url_key].get("summary", "")
-            # Compare first 80 chars to detect meaningful content change
+        title_key = re.sub(r"[\s\W]", "", a.title)[:30].lower()
+
+        if url_key and url_key in url_map:
+            prev_summary = url_map[url_key].get("summary", "")
             if prev_summary and a.summary and prev_summary[:80] != a.summary[:80]:
                 a.is_updated = True
                 a.previous_summary = prev_summary
                 result.append(a)
-            # else: same article seen before → skip
+            # else: same URL same content → skip
+        elif title_key and title_key in title_map:
+            pass  # same/similar title seen before → skip
         else:
             result.append(a)
     return result
@@ -123,11 +143,11 @@ def main():
         sys.exit(0)
 
     # ── 3. Save this run & cross-run dedup ────────────────────────────────────
-    print(f"\n[3/4] 跨次比對去重...")
-    previous = load_today_previous(today)
-    print(f"      今日先前已收錄：{len(previous)} 則（來自歷史爬梳）")
+    print(f"\n[3/4] 跨次比對去重（48 小時範圍）...")
+    url_map, title_map = load_previous_48h()
+    print(f"      過去 48 小時已收錄：{len(url_map)} 則（URL）、{len(title_map)} 則（標題）")
 
-    new_articles = cross_run_dedup(articles, previous)
+    new_articles = cross_run_dedup(articles, url_map, title_map)
     updated = sum(1 for a in new_articles if a.is_updated)
     brand_new = len(new_articles) - updated
     print(f"      本次新增：{brand_new} 則　更新：{updated} 則　重複略過：{len(articles) - len(new_articles)} 則")

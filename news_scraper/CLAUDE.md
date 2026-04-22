@@ -52,13 +52,18 @@ news_scraper/
 ### 流程
 1. Perplexity AI（sonar model）+ Google News RSS **並行**執行
 2. 合併 → 去重（URL 精確比對 + 標題前 30 字模糊比對）
-3. 過濾 48 小時內新聞（`filter_today(hours=48)`）
-4. 跨次比對：同 URL 但摘要不同 → 標記 `is_updated=True` 保留；完全相同 → 略過
+3. 過濾 48 小時內新聞（`filter_today(hours=48)`），同時排除未來日期文章（2026-04-23 修正）
+4. 跨次比對：同 URL 但摘要不同 → 標記 `is_updated=True` 保留；完全相同或標題相似 → 略過
+
+### `filter_today` 雙向過濾（2026-04-23 修正）
+- **下界**：cutoff = now − 48h，捨棄超過 48 小時的舊聞
+- **上界**：future_limit = now + 2h，捨棄未來日期文章（Perplexity 偶爾回傳錯誤日期）
+- 捨棄時印出 log，例如：`[scraper] 捨棄未來日期新聞（2026-04-30）：標題...`
 
 ### 資料儲存
 - 每次爬梳儲存 `runs/YYYY-MM-DD_HHMMSS.json`（所有文章）
 - 同時儲存 `runs/YYYY-MM-DD_HHMMSS_meta.json`（pos/neu/neg 統計）
-- `load_today_previous()` 讀取今日先前各次結果，注意須排除 `_meta.json`（已修正 bug）
+- `load_previous_48h()` 讀取過去 48 小時所有 run 檔（已取代原本僅讀當天的 `load_today_previous`）
 
 ---
 
@@ -98,14 +103,15 @@ news_scraper/
 | 路由 | 用途 |
 |------|------|
 | `GET /` | 前端介面 |
-| `GET /api/status` | 最後執行時間 + 是否忙碌 |
+| `GET /api/status` | 最後執行時間 + 是否忙碌 + `server_date`（台北時區，2026-04-23） |
 | `GET /api/scrape` | SSE 串流，執行 main.py 並即時回傳 log |
 | `GET /api/keywords` | 讀取目前關鍵字 |
 | `PUT /api/keywords` | 儲存關鍵字到 config.json |
 | `GET /api/reports` | 列出所有歷史爬梳 meta |
 | `GET /api/reports/{timestamp}` | 讀取指定報告 Markdown |
 | `GET /api/overview?start=&end=` | 跨日期範圍輿情總覽 |
-| `GET /api/moenv-report?start=&end=` | SSE 串流，生成仿環境部格式輿情報告（2026-04-21 新增）|
+| `GET /api/articles?start=&end=` | 回傳日期範圍文章清單（含 idx），供輿情報告勾選（2026-04-23 新增）|
+| `GET /api/moenv-report?start=&end=&excluded_idx=` | SSE 串流，生成仿環境部格式輿情報告；`excluded_idx` 為逗號分隔的排除文章索引（2026-04-23 擴充）|
 
 ### SSE 通訊協定（moenv-report）
 - 進度訊息：`data: 文字說明\n\n`
@@ -158,12 +164,22 @@ news_scraper/
   3. **定期輿情總覽**：日期範圍選擇（**預設為系統當日**），可產出跨期 Markdown 報告，或點「📄 產生輿情報告」生成仿環境部格式報告
   4. **歷史爬梳紀錄**：列出所有 meta，點擊查看 Modal 報告
 
-### 仿環境部報告前端（2026-04-21 新增）
-- 「📄 產生輿情報告」amber 按鈕：觸發 `/api/moenv-report` SSE
+### 仿環境部報告前端（2026-04-21 新增，2026-04-23 擴充新聞選擇流程）
+- 「📄 產生輿情報告」amber 按鈕 → 詢問 Modal（是否要選擇新聞）
+  - **否，直接產生**：`moenvDirectGenerate()` → `_startMoenvSSE()`
+  - **是，讓我選擇**：`moenvOpenSelector()` → 呼叫 `/api/articles` → 新聞選擇 Modal
+- **新聞選擇 Modal**：列出所有文章（預設全勾選），工具列有全選/全不選，底部顯示排除則數
+  - `toggleArticle(idx)` 切換單篇；`excluded` 物件 `{idx: true}` 記錄排除項目
+  - 「確認，產生報告（N 則）」→ `moenvConfirmSelection()` → `_startMoenvSSE()`
+  - `_startMoenvSSE()` 將 `excluded` 的 keys 組成 `excluded_idx=0,2,5` 附加到 URL
 - 進度 log 方塊：即時顯示生成步驟（分群、議題生成等）
 - 完成後彈出綠色標頭 Modal，顯示完整報告（marked.js 渲染）
 - **列印功能**：`printMoenvReport()` 開新視窗，套用列印樣式，觸發 `window.print()`
-- Alpine.js 狀態：`moenvGenerating`, `moenvLogs`, `moenvStatus`, `moenvContent`, `moenvModalOpen`
+- Alpine.js 狀態：`moenvGenerating`, `moenvLogs`, `moenvStatus`, `moenvContent`, `moenvModalOpen`, `moenvConfirmOpen`, `moenvSelectOpen`, `articleList`, `articleListLoading`, `excluded`
+
+### 定期輿情總覽日期預設值（2026-04-23 修正）
+- 原本用 `new Date().toISOString().slice(0,10)`（UTC），台灣 UTC+8 午夜前 8 小時會差一天
+- 改為 `loadStatus()` 完成後從 `d.server_date` 取得（後端以台北時區計算）
 
 ---
 
@@ -181,6 +197,9 @@ news_scraper/
 | 輿情報告議題分群固定不變 | TOPIC_GROUPS 為硬寫常數，關鍵字異動不反映 | 改為動態 AI 分群（reporter_moenv.py） |
 | Perplexity API 單次失敗即放棄 | 無重試機制，Connection error 直接跳過 | 加入 `_with_retry()`，最多重試 2 次（間隔 3/6 秒） |
 | 瀏覽器 console 出現大量 404 | 瀏覽器自動請求 `/favicon.ico`，系統未提供 | 在 HTML `<head>` 加入 SVG data URI 內嵌圖示 |
+| 定期輿情總覽預設日期與台灣日期不符 | `new Date().toISOString()` 回傳 UTC，台灣 UTC+8 最多差一天 | `/api/status` 新增 `server_date` 欄位（台北時區），前端從伺服器取得 |
+| 爬梳出現 4/30 等未來日期但內容為舊聞 | Perplexity 偶爾回傳錯誤日期，`filter_today` 無上界檢查 | `filter_today` 加入上界：`dt > now + 2h` 即捨棄，並印出警告 log |
+| 跨次去重僅比對當天、只用 URL | `load_today_previous` 只讀同日前綴檔，`cross_run_dedup` 無標題比對 | 改為 `load_previous_48h()`（讀 48h 內所有 run），新增標題正規化 30 字比對 |
 
 ---
 
@@ -310,3 +329,7 @@ def _with_retry(fn, max_retries=2, base_delay=3.0):
 | `feat(reporter_moenv): 議題分群改為依當前關鍵字動態產生` | commit 3455792，動態 AI 分群 |
 | `feat(analyzer): 新增方案三 BERT+規則混合情緒分析引擎` | commit e45a23d，analyzer_hybrid.py |
 | `fix(reporter_moenv): 加入 Perplexity API 重試機制與 timeout` | commit 0dec482 |
+| `fix(scraper): filter_today 加入未來日期上界過濾` | 2026-04-23，捨棄 dt > now+2h 的文章 |
+| `fix(main): 跨次去重改為 48 小時範圍 + 標題比對` | 2026-04-23，load_previous_48h + title_key |
+| `fix(server): /api/status 加入 server_date 台北時區` | 2026-04-23，前端日期預設值改從伺服器取得 |
+| `feat(server,frontend): 輿情報告新聞選擇功能` | 2026-04-23，新增 /api/articles、excluded_idx 參數、詢問 Modal、新聞選擇 Modal |

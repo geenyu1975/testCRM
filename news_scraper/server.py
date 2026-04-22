@@ -59,7 +59,9 @@ async def status():
         analyzer_mode = get_analyzer_mode()
     except ImportError:
         analyzer_mode = "rule"
-    return {"last_run": last_run, "busy": _scrape_lock.locked(), "analyzer_mode": analyzer_mode}
+    tz_taipei = timezone(timedelta(hours=8))
+    server_date = datetime.now(tz_taipei).strftime("%Y-%m-%d")
+    return {"last_run": last_run, "busy": _scrape_lock.locked(), "analyzer_mode": analyzer_mode, "server_date": server_date}
 
 
 # ── Scrape (SSE) ──────────────────────────────────────────────────────────────
@@ -285,6 +287,38 @@ async def get_overview(
     return {"status": "ok", "content": "\n".join(content_lines), "total": len(articles)}
 
 
+# ── Articles list (for report selection) ─────────────────────────────────────
+
+@app.get("/api/articles")
+async def get_articles(
+    start: str = Query(..., description="起始日期 YYYY-MM-DD"),
+    end:   str = Query(..., description="結束日期 YYYY-MM-DD"),
+):
+    """回傳日期範圍內的去重文章清單，供前端勾選後再產生報告。"""
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", start) or \
+       not re.match(r"^\d{4}-\d{2}-\d{2}$", end):
+        raise HTTPException(400, "日期格式錯誤")
+    try:
+        start_date = datetime.strptime(start, "%Y-%m-%d").date()
+        end_date   = datetime.strptime(end,   "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(400, "無效日期")
+    if not RUNS_DIR.exists():
+        return []
+    news_objs, _ = _load_articles_for_range(start_date, end_date)
+    return [
+        {
+            "idx":            i,
+            "title":          a.title,
+            "source":         a.source,
+            "published":      a.published,
+            "url":            a.url,
+            "keywords_found": a.keywords_found,
+        }
+        for i, a in enumerate(news_objs)
+    ]
+
+
 # ── MOENV-style report (SSE) ─────────────────────────────────────────────────
 
 def _load_articles_for_range(start_date, end_date) -> tuple[list, str]:
@@ -340,8 +374,9 @@ def _load_articles_for_range(start_date, end_date) -> tuple[list, str]:
 
 @app.get("/api/moenv-report")
 async def moenv_report_sse(
-    start: str = Query(..., description="起始日期 YYYY-MM-DD"),
-    end:   str = Query(..., description="結束日期 YYYY-MM-DD"),
+    start:        str = Query(..., description="起始日期 YYYY-MM-DD"),
+    end:          str = Query(..., description="結束日期 YYYY-MM-DD"),
+    excluded_idx: str = Query("",  description="逗號分隔的排除文章索引，如 0,2,5"),
 ):
     """SSE：生成仿環境部格式輿情報告，邊生成邊串流進度，最後推送完整 Markdown。"""
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", start) or \
@@ -360,6 +395,12 @@ async def moenv_report_sse(
     if not RUNS_DIR.exists():
         raise HTTPException(404, "尚無爬梳資料")
 
+    excluded_set: set[int] = set()
+    for part in excluded_idx.split(","):
+        part = part.strip()
+        if part.isdigit():
+            excluded_set.add(int(part))
+
     async def event_stream():
         import asyncio
         try:
@@ -376,6 +417,8 @@ async def moenv_report_sse(
 
         def run_generation():
             news_objs, period_label = _load_articles_for_range(start_date, end_date)
+            if excluded_set:
+                news_objs = [a for i, a in enumerate(news_objs) if i not in excluded_set]
             if not news_objs:
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", "查無資料"))
                 return

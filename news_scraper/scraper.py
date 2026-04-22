@@ -117,10 +117,13 @@ def _parse_date(s: str) -> datetime | None:
 
 def filter_today(articles: list["NewsArticle"], hours: int = 48) -> list["NewsArticle"]:
     """Keep articles published within the last `hours` hours.
+    Also reject articles with future dates (Perplexity occasionally returns wrong dates).
     Articles with unparseable dates are kept to avoid silent data loss."""
     from datetime import timezone, timedelta
-    cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=hours)
-    kept, dropped = [], 0
+    now = datetime.now(tz=timezone.utc)
+    cutoff = now - timedelta(hours=hours)
+    future_limit = now + timedelta(hours=2)  # allow 2-hour timezone tolerance
+    kept, dropped_old, dropped_future = [], 0, 0
     for a in articles:
         dt = _parse_date(a.published)
         if dt is None:
@@ -129,12 +132,17 @@ def filter_today(articles: list["NewsArticle"], hours: int = 48) -> list["NewsAr
         # Make timezone-aware for comparison
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        if dt >= cutoff:
+        if dt > future_limit:
+            print(f"[scraper] 捨棄未來日期新聞（{a.published}）：{a.title[:40]}")
+            dropped_future += 1
+        elif dt >= cutoff:
             kept.append(a)
         else:
-            dropped += 1
-    if dropped:
-        print(f"[scraper] 過濾舊新聞：捨棄 {dropped} 則（逾 {hours} 小時），保留 {len(kept)} 則")
+            dropped_old += 1
+    if dropped_old:
+        print(f"[scraper] 過濾舊新聞：捨棄 {dropped_old} 則（逾 {hours} 小時），保留 {len(kept)} 則")
+    if dropped_future:
+        print(f"[scraper] 過濾未來日期：捨棄 {dropped_future} 則")
     return kept
 
 
