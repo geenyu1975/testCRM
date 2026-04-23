@@ -10,10 +10,11 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import feedparser
+import requests
 from bs4 import BeautifulSoup
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -343,6 +344,114 @@ def scrape_rss_all() -> list[NewsArticle]:
     return all_articles
 
 
+# ── PTT ──────────────────────────────────────────────────────────────────────
+# 使用 curl-cffi 模擬 Chrome TLS 指紋，繞過 PTT 的 TLS 辨識防護
+
+PTT_BASE    = "https://www.ptt.cc"
+PTT_COOKIE  = {"Cookie": "over18=1"}
+PTT_BOARDS  = [
+    {"board": "Gossiping", "filter_kw": True},   # 八卦板（最活躍），需關鍵字過濾
+    {"board": "Stock",     "filter_kw": True},   # 股市板（碳費/ESG/台積電討論），需關鍵字過濾
+]
+
+
+def _curl_get(url: str, headers: dict | None = None, timeout: int = 10):
+    """使用 curl-cffi 模擬 Chrome 107 TLS 指紋發出 GET 請求（對 PTT 最穩定）。"""
+    try:
+        from curl_cffi import requests as _cr
+        return _cr.get(url, headers=headers or {}, impersonate="chrome107", timeout=timeout)
+    except ImportError:
+        raise RuntimeError("curl-cffi 未安裝，請執行：pip install curl-cffi")
+
+
+def _parse_ptt_date(date_str: str) -> str:
+    """Convert PTT date strings (' 4/23', '4/23') to YYYY-MM-DD."""
+    from datetime import date as _date
+    date_str = date_str.strip()
+    year = datetime.now().year
+    try:
+        dt = datetime.strptime(f"{date_str} {year}", "%m/%d %Y")
+        if dt.date() > _date.today():   # 跨年保護
+            dt = dt.replace(year=year - 1)
+        return dt.strftime("%Y-%m-%d")
+    except ValueError:
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+def _scrape_ptt_board(board: str, keywords: list[str],
+                      filter_kw: bool, pages: int = 2) -> list[NewsArticle]:
+    articles = []
+    url = f"{PTT_BASE}/bbs/{board}/"
+    for _ in range(pages):
+        try:
+            resp = _curl_get(url, headers=PTT_COOKIE)
+            resp.raise_for_status()
+        except Exception as e:
+            print(f"[scraper] PTT {board} error: {e}")
+            break
+
+        soup  = BeautifulSoup(resp.content.decode("utf-8", errors="replace"), "html.parser")
+        raw   = [e for e in soup.select(".r-ent") if e.select_one(".title a")]
+        print(f"           fetched {len(raw)} entries", end="")
+        for entry in raw:
+            title_tag = entry.select_one(".title a")
+            title = title_tag.get_text(strip=True)
+            if filter_kw and not any(kw in title for kw in keywords):
+                continue
+
+            href      = title_tag.get("href", "")
+            art_url   = PTT_BASE + href
+            date_tag  = entry.select_one(".date")
+            push_tag  = entry.select_one(".nrec span")
+            published = _parse_ptt_date(date_tag.get_text() if date_tag else "")
+            push_cnt  = push_tag.get_text(strip=True) if push_tag else ""
+            summary   = f"[推 {push_cnt}] {title}" if push_cnt else title
+            kw_found  = find_keywords(title)
+
+            articles.append(NewsArticle(
+                title=title,
+                summary=summary,
+                url=art_url,
+                source=f"PTT/{board}",
+                published=published,
+                keywords_found=kw_found if kw_found else [board],
+            ))
+
+        print(f", 關鍵字命中 {len(articles)} 則")
+        # 找「上頁」連結
+        paging = soup.select(".btn-group-paging .btn.wide")
+        prev_href = paging[1].get("href", "") if len(paging) >= 2 else ""
+        if not prev_href or "disabled" in (paging[1].get("class") or []):
+            break
+        url = PTT_BASE + prev_href
+        time.sleep(0.5)
+
+    return articles
+
+
+def scrape_ptt(keywords: list[str]) -> list[NewsArticle]:
+    """爬取 PTT Gossiping 與 Energy 板（均需關鍵字過濾）。"""
+    all_articles: list[NewsArticle] = []
+    for cfg in PTT_BOARDS:
+        board = cfg["board"]
+        print(f"[scraper] PTT fetch: {board}")
+        results = _scrape_ptt_board(board, keywords, cfg["filter_kw"])
+        print(f"           → {len(results)} posts")
+        all_articles.extend(results)
+        time.sleep(1)
+    return all_articles
+
+
+# ── Dcard ─────────────────────────────────────────────────────────────────────
+# Dcard 使用 Cloudflare 保護（JS 挑戰），curl-cffi 無法繞過。
+# 目前暫時回傳空清單；未來可改用 Playwright 實作。
+
+def scrape_dcard(keywords: list[str]) -> list[NewsArticle]:
+    """Dcard 受 Cloudflare JS 挑戰保護，目前暫不支援。"""
+    print("[scraper] Dcard: 受 Cloudflare 保護，暫時略過（需 Playwright 才能存取）")
+    return []
+
+
 # ── Dedup & entry point ───────────────────────────────────────────────────────
 
 def deduplicate(articles: list[NewsArticle]) -> list[NewsArticle]:
@@ -371,42 +480,59 @@ def deduplicate(articles: list[NewsArticle]) -> list[NewsArticle]:
 
 def scrape_all() -> list[NewsArticle]:
     """
-    Run Perplexity AI search and Google News RSS **in parallel**, then
+    Run Perplexity AI, Google News RSS, PTT, and Dcard **in parallel**, then
     merge and deduplicate the combined results.
 
-    If PERPLEXITY_API_KEY is not set, only RSS is used.
+    If PERPLEXITY_API_KEY is not set, only RSS + PTT + Dcard are used.
     """
     import concurrent.futures
 
-    api_key = _load_api_key()
+    api_key  = _load_api_key()
+    keywords = get_keywords()
     futures_map: dict[str, concurrent.futures.Future] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         if api_key:
-            print("[scraper] Launching Perplexity + RSS in parallel...")
+            print("[scraper] Launching Perplexity + RSS + PTT + Dcard in parallel...")
             futures_map["perplexity"] = pool.submit(scrape_perplexity, api_key)
         else:
-            print("[scraper] PERPLEXITY_API_KEY not set → RSS only")
-        futures_map["rss"] = pool.submit(scrape_rss_all)
+            print("[scraper] PERPLEXITY_API_KEY not set → RSS + PTT + Dcard only")
+        futures_map["rss"]   = pool.submit(scrape_rss_all)
+        futures_map["ptt"]   = pool.submit(scrape_ptt,   keywords)
+        futures_map["dcard"] = pool.submit(scrape_dcard, keywords)
 
     perplexity_articles: list[NewsArticle] = []
-    rss_articles: list[NewsArticle] = []
+    rss_articles:        list[NewsArticle] = []
+    ptt_articles:        list[NewsArticle] = []
+    dcard_articles:      list[NewsArticle] = []
 
     if "perplexity" in futures_map:
         try:
             perplexity_articles = futures_map["perplexity"].result()
         except Exception as e:
             print(f"[scraper] Perplexity thread failed: {e}")
-
     try:
         rss_articles = futures_map["rss"].result()
     except Exception as e:
         print(f"[scraper] RSS thread failed: {e}")
+    try:
+        ptt_articles = futures_map["ptt"].result()
+    except Exception as e:
+        print(f"[scraper] PTT thread failed: {e}")
+    try:
+        dcard_articles = futures_map["dcard"].result()
+    except Exception as e:
+        print(f"[scraper] Dcard thread failed: {e}")
 
-    print(f"[scraper] Perplexity: {len(perplexity_articles)} 則　RSS: {len(rss_articles)} 則　→ 合併去重中...")
+    print(
+        f"[scraper] Perplexity: {len(perplexity_articles)} 則　"
+        f"RSS: {len(rss_articles)} 則　"
+        f"PTT: {len(ptt_articles)} 則　"
+        f"Dcard: {len(dcard_articles)} 則　→ 合併去重中..."
+    )
 
-    # Perplexity results first so AI-searched data wins on title collision
-    combined = perplexity_articles + rss_articles
+    # Perplexity first so AI-searched data wins on title collision
+    combined = perplexity_articles + rss_articles + ptt_articles + dcard_articles
     unique = deduplicate(combined)
     print(f"[scraper] 去重後剩 {len(unique)} 則")
     return unique
