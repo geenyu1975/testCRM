@@ -167,6 +167,41 @@ def _load_api_key() -> str | None:
     return None
 
 
+def _load_env_key(var_name: str) -> str | None:
+    """
+    Generic loader: read *var_name* from os.environ first, then .env file.
+    Returns None (never raises) — callers decide whether to Fail Fast or skip.
+    """
+    key = os.environ.get(var_name, "").strip()
+    if key:
+        return key
+
+    env_path = Path(__file__).parent / ".env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith(var_name):
+                _, _, val = line.partition("=")
+                val = val.strip().strip('"').strip("'")
+                if val:
+                    return val
+    return None
+
+
+def _require_env_key(var_name: str) -> str:
+    """
+    Fail Fast: raise RuntimeError immediately if *var_name* is not set.
+    Use this for features that MUST have a key to function.
+    """
+    val = _load_env_key(var_name)
+    if not val:
+        raise RuntimeError(
+            f"[scraper] 缺少必要環境變數 {var_name}。"
+            f"請在 .env 檔案中設定 {var_name}=<your_key>，不可為空。"
+        )
+    return val
+
+
 def _extract_json_list(text: str) -> list:
     """Pull a JSON array out of a response that may have markdown fencing."""
     # Strip ```json ... ``` fences
@@ -350,8 +385,9 @@ def scrape_rss_all() -> list[NewsArticle]:
 PTT_BASE    = "https://www.ptt.cc"
 PTT_COOKIE  = {"Cookie": "over18=1"}
 PTT_BOARDS  = [
-    {"board": "Gossiping", "filter_kw": True},   # 八卦板（最活躍），需關鍵字過濾
-    {"board": "Stock",     "filter_kw": True},   # 股市板（碳費/ESG/台積電討論），需關鍵字過濾
+    {"board": "Gossiping",    "filter_kw": True},   # 八卦板（最活躍），需關鍵字過濾
+    {"board": "HatePolitics", "filter_kw": True},   # 政黑板（環境政策政治討論），需關鍵字過濾
+    {"board": "Stock",        "filter_kw": True},   # 股市板（碳費/ESG/台積電討論），需關鍵字過濾
 ]
 
 
@@ -452,6 +488,91 @@ def scrape_dcard(keywords: list[str]) -> list[NewsArticle]:
     return []
 
 
+# ── YouTube Data API v3 ───────────────────────────────────────────────────────
+
+YOUTUBE_SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
+YOUTUBE_MAX_RESULTS = 10  # per keyword batch (quota: 100 units/search)
+
+def scrape_youtube(keywords: list[str]) -> list[NewsArticle]:
+    """
+    使用 YouTube Data API v3 搜尋環境相關影片。
+    金鑰必須設定在 .env 的 YOUTUBE_API_KEY，否則 Fail Fast 並回傳空清單。
+    每日免費配額：10,000 units；每次 search 消耗 100 units。
+    """
+    api_key = _load_env_key("YOUTUBE_API_KEY")
+    if not api_key:
+        print("[scraper] YouTube: YOUTUBE_API_KEY 未設定，略過 YouTube 爬梳")
+        return []
+
+    # 只取前幾個關鍵字避免消耗過多配額（每次 search = 100 units）
+    search_terms = ["台灣環境部 環保", "台灣碳費 淨零", "台灣空汙 PM2.5"]
+    # 加入前 3 個自訂關鍵字
+    for kw in keywords[:3]:
+        search_terms.append(f"台灣 {kw}")
+
+    now_taipei = datetime.now().astimezone()
+    published_after = (now_taipei - timedelta(days=7)).strftime("%Y-%m-%dT00:00:00Z")
+
+    articles: list[NewsArticle] = []
+    seen_ids: set[str] = set()
+
+    for term in search_terms:
+        try:
+            params = {
+                "part":          "snippet",
+                "q":             term,
+                "type":          "video",
+                "regionCode":    "TW",
+                "relevanceLanguage": "zh",
+                "publishedAfter": published_after,
+                "maxResults":    YOUTUBE_MAX_RESULTS,
+                "key":           api_key,
+            }
+            resp = requests.get(YOUTUBE_SEARCH_URL, params=params, timeout=15)
+            if resp.status_code == 403:
+                # Fail Fast on auth error — key invalid or quota exhausted
+                raise RuntimeError(
+                    f"[scraper] YouTube API 回傳 403：API 金鑰無效或已超出每日配額。"
+                    f"請確認 YOUTUBE_API_KEY 正確，或明日再試。"
+                )
+            resp.raise_for_status()
+            data = resp.json()
+
+            for item in data.get("items", []):
+                vid_id = item.get("id", {}).get("videoId", "")
+                if not vid_id or vid_id in seen_ids:
+                    continue
+                seen_ids.add(vid_id)
+
+                snippet = item.get("snippet", {})
+                title   = snippet.get("title", "").strip()
+                summary = snippet.get("description", "")[:200].strip()
+                pub_at  = snippet.get("publishedAt", "")[:10]  # YYYY-MM-DD
+                url     = f"https://www.youtube.com/watch?v={vid_id}"
+                source  = f"YouTube / {snippet.get('channelTitle', '')}"
+
+                if not title:
+                    continue
+
+                articles.append(NewsArticle(
+                    title=title,
+                    summary=summary or title,
+                    url=url,
+                    source=source,
+                    date=pub_at,
+                ))
+
+            time.sleep(0.5)  # 避免超出速率限制
+
+        except RuntimeError:
+            raise  # Fail Fast — 重新拋出讓 scrape_all 捕獲
+        except Exception as e:
+            print(f"[scraper] YouTube 搜尋「{term}」失敗: {e}")
+
+    print(f"[scraper] YouTube: 取得 {len(articles)} 則影片")
+    return articles
+
+
 # ── Dedup & entry point ───────────────────────────────────────────────────────
 
 def deduplicate(articles: list[NewsArticle]) -> list[NewsArticle]:
@@ -480,10 +601,11 @@ def deduplicate(articles: list[NewsArticle]) -> list[NewsArticle]:
 
 def scrape_all() -> list[NewsArticle]:
     """
-    Run Perplexity AI, Google News RSS, PTT, and Dcard **in parallel**, then
-    merge and deduplicate the combined results.
+    Run Perplexity AI, Google News RSS, PTT, Dcard, and YouTube **in parallel**,
+    then merge and deduplicate the combined results.
 
-    If PERPLEXITY_API_KEY is not set, only RSS + PTT + Dcard are used.
+    If PERPLEXITY_API_KEY is not set, only RSS + PTT + Dcard + YouTube are used.
+    If YOUTUBE_API_KEY is not set, YouTube is silently skipped.
     """
     import concurrent.futures
 
@@ -491,20 +613,22 @@ def scrape_all() -> list[NewsArticle]:
     keywords = get_keywords()
     futures_map: dict[str, concurrent.futures.Future] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         if api_key:
-            print("[scraper] Launching Perplexity + RSS + PTT + Dcard in parallel...")
+            print("[scraper] Launching Perplexity + RSS + PTT + Dcard + YouTube in parallel...")
             futures_map["perplexity"] = pool.submit(scrape_perplexity, api_key)
         else:
-            print("[scraper] PERPLEXITY_API_KEY not set → RSS + PTT + Dcard only")
-        futures_map["rss"]   = pool.submit(scrape_rss_all)
-        futures_map["ptt"]   = pool.submit(scrape_ptt,   keywords)
-        futures_map["dcard"] = pool.submit(scrape_dcard, keywords)
+            print("[scraper] PERPLEXITY_API_KEY not set → RSS + PTT + Dcard + YouTube only")
+        futures_map["rss"]     = pool.submit(scrape_rss_all)
+        futures_map["ptt"]     = pool.submit(scrape_ptt,     keywords)
+        futures_map["dcard"]   = pool.submit(scrape_dcard,   keywords)
+        futures_map["youtube"] = pool.submit(scrape_youtube, keywords)
 
     perplexity_articles: list[NewsArticle] = []
     rss_articles:        list[NewsArticle] = []
     ptt_articles:        list[NewsArticle] = []
     dcard_articles:      list[NewsArticle] = []
+    youtube_articles:    list[NewsArticle] = []
 
     if "perplexity" in futures_map:
         try:
@@ -523,16 +647,24 @@ def scrape_all() -> list[NewsArticle]:
         dcard_articles = futures_map["dcard"].result()
     except Exception as e:
         print(f"[scraper] Dcard thread failed: {e}")
+    try:
+        youtube_articles = futures_map["youtube"].result()
+    except RuntimeError as e:
+        # Fail Fast: YouTube key invalid or quota exceeded — surface clearly
+        print(f"[scraper] ⚠️  YouTube Fail Fast: {e}")
+    except Exception as e:
+        print(f"[scraper] YouTube thread failed: {e}")
 
     print(
         f"[scraper] Perplexity: {len(perplexity_articles)} 則　"
         f"RSS: {len(rss_articles)} 則　"
         f"PTT: {len(ptt_articles)} 則　"
-        f"Dcard: {len(dcard_articles)} 則　→ 合併去重中..."
+        f"Dcard: {len(dcard_articles)} 則　"
+        f"YouTube: {len(youtube_articles)} 則　→ 合併去重中..."
     )
 
     # Perplexity first so AI-searched data wins on title collision
-    combined = perplexity_articles + rss_articles + ptt_articles + dcard_articles
+    combined = perplexity_articles + rss_articles + ptt_articles + dcard_articles + youtube_articles
     unique = deduplicate(combined)
     print(f"[scraper] 去重後剩 {len(unique)} 則")
     return unique
