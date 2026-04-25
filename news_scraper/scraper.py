@@ -202,6 +202,24 @@ def _require_env_key(var_name: str) -> str:
     return val
 
 
+# HTML 解析最大輸入長度（512 KB）：防止超大 payload 造成 DoS
+_HTML_MAX_BYTES = 512 * 1024  # 512 KB
+
+def _safe_parse_html(raw: str) -> "BeautifulSoup":
+    """
+    安全 HTML 解析統一入口：
+    1. 強制長度截斷（512 KB），防止超大 payload DoS。
+    2. 固定使用 Python 內建 html.parser（非 lxml），完全迴避 XXE 風險。
+       ⚠️  請勿改為 "lxml" 或 "lxml-xml"，lxml 支援 XML 外部實體（XXE）。
+    3. 僅供內部使用，所有外部 HTML 必須經此函式解析。
+    """
+    if len(raw) > _HTML_MAX_BYTES:
+        raw = raw[:_HTML_MAX_BYTES]
+        print(f"[scraper] ⚠️  HTML 輸入超過 {_HTML_MAX_BYTES // 1024} KB，已截斷以防 DoS")
+    # 固定使用 html.parser — 不可替換為 lxml 或 lxml-xml
+    return BeautifulSoup(raw, "html.parser")
+
+
 def _extract_json_list(text: str) -> list:
     """Pull a JSON array out of a response that may have markdown fencing."""
     # Strip ```json ... ``` fences
@@ -340,7 +358,7 @@ def _scrape_rss_source(source: dict) -> list[NewsArticle]:
         feed = feedparser.parse(source["url"])
         for entry in feed.entries[:15]:
             title = entry.get("title", "")
-            summary = BeautifulSoup(entry.get("summary", ""), "html.parser").get_text()
+            summary = _safe_parse_html(entry.get("summary", "")).get_text()
             url = entry.get("link", "")
             published = entry.get("published", datetime.now().strftime("%Y-%m-%d %H:%M"))
 
@@ -426,7 +444,7 @@ def _scrape_ptt_board(board: str, keywords: list[str],
             print(f"[scraper] PTT {board} error: {e}")
             break
 
-        soup  = BeautifulSoup(resp.content.decode("utf-8", errors="replace"), "html.parser")
+        soup  = _safe_parse_html(resp.content.decode("utf-8", errors="replace"))
         raw   = [e for e in soup.select(".r-ent") if e.select_one(".title a")]
         print(f"           fetched {len(raw)} entries", end="")
         for entry in raw:
