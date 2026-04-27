@@ -12,11 +12,16 @@ MOENV-style Intelligence Report Generator
 再依分群結果聚類文章，確保關鍵字有增修時報告自動反映。
 """
 
+import hashlib
 import json
 import re
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, TypeVar
+
+# 分群快取檔路徑（與 reporter_moenv.py 同目錄）
+_CACHE_PATH = Path(__file__).parent / ".topic_group_cache.json"
 
 _T = TypeVar("_T")
 
@@ -66,6 +71,37 @@ _GROUPING_TEMPLATE = """\
   {{"name": "議題群組名稱", "keywords": ["關鍵字A", "關鍵字B"]}},
   ...
 ]"""
+
+
+def _keywords_hash(keywords: list[str]) -> str:
+    """對關鍵字清單計算 SHA-1 摘要，用於快取有效性判斷。"""
+    joined = "|".join(sorted(keywords))
+    return hashlib.sha1(joined.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_group_cache(kw_hash: str) -> list[tuple[str, list[str]]] | None:
+    """讀取分群快取；若 hash 不符或檔案損毀則回傳 None。"""
+    if not _CACHE_PATH.exists():
+        return None
+    try:
+        cache = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+        if cache.get("hash") != kw_hash:
+            return None
+        return [(g["name"], g["keywords"]) for g in cache["groups"]]
+    except Exception:
+        return None
+
+
+def _save_group_cache(kw_hash: str, groups: list[tuple[str, list[str]]]) -> None:
+    """將分群結果寫入快取。"""
+    try:
+        data = {
+            "hash": kw_hash,
+            "groups": [{"name": n, "keywords": kws} for n, kws in groups],
+        }
+        _CACHE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        print(f"[reporter_moenv] 快取寫入失敗（不影響功能）：{e}")
 
 
 def _build_dynamic_topic_groups(
@@ -215,9 +251,8 @@ def _cluster_articles(
 # ── Perplexity 敘事生成 ───────────────────────────────────────────────────────
 
 _NARRATIVE_SYSTEM = (
-    f"你是環境部{ISSUER}的資深輿情分析師，負責每日輿情報告撰寫。"
-    "請僅根據使用者提供的新聞清單進行分析與撰寫，不需要搜尋額外資訊。"
-    "所有內容使用繁體中文，語氣正式、客觀。"
+    f"你是環境部{ISSUER}的輿情分析師。"
+    "依使用者提供的新聞撰寫報告，不搜尋額外資訊，繁體中文，語氣正式。"
 )
 
 _NARRATIVE_TEMPLATE = """\
@@ -246,7 +281,7 @@ def _call_perplexity_narrative(
         icon = {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(sentiment.label, "")
         line = f"{i}. {icon}【{article.source}】{article.title}"
         if article.summary:
-            line += f"\n   摘要：{article.summary[:180]}"
+            line += f"\n   摘要：{article.summary[:100]}"
         news_list_lines.append(line)
 
     prompt = _NARRATIVE_TEMPLATE.format(
@@ -360,13 +395,18 @@ def generate_moenv_report(
     keywords = get_keywords()
     _log(f"讀取關鍵字：{len(keywords)} 個")
 
-    # ── Step 2：動態分群 ──────────────────────────────────────────────────────
-    topic_groups = None
-    if client:
+    # ── Step 2：動態分群（優先讀快取，關鍵字未變則不呼叫 AI）────────────────
+    kw_hash     = _keywords_hash(keywords)
+    topic_groups = _load_group_cache(kw_hash)
+
+    if topic_groups:
+        _log(f"使用快取分群（關鍵字未異動）：{len(topic_groups)} 個議題群組")
+    elif client:
         _log("以 AI 動態分析關鍵字議題群組...")
         topic_groups = _build_dynamic_topic_groups(keywords, client)
         if topic_groups:
-            _log(f"AI 分群完成：{len(topic_groups)} 個議題群組 "
+            _save_group_cache(kw_hash, topic_groups)
+            _log(f"AI 分群完成並快取：{len(topic_groups)} 個議題群組 "
                  f"（{', '.join(n for n, _ in topic_groups)}）")
             time.sleep(0.5)
 

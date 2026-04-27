@@ -49,10 +49,13 @@ PERPLEXITY_MODEL = "sonar"
 
 # ── 動態查詢建構（根據 config.json 關鍵字，取代硬寫查詢） ──────────────────────
 
-def build_perplexity_queries(keywords: list[str], batch_size: int = 4) -> list[str]:
+def build_perplexity_queries(keywords: list[str], batch_size: int = 6) -> list[str]:
     """
     將關鍵字分批（每批 batch_size 個），組成 Perplexity 搜尋查詢。
     例如 ["碳費","環評","非法棄置","資源回收"] → "台灣碳費、環評、非法棄置、資源回收最新新聞"
+
+    batch_size 從 4 調整為 6：78 個關鍵字產生約 13 次查詢（原 20 次），
+    減少約 35% API 呼叫，在關鍵字覆蓋率幾乎不變的前提下大幅降低 token 用量。
     """
     queries = []
     for i in range(0, len(keywords), batch_size):
