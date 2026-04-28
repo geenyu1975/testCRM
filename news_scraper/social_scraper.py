@@ -249,13 +249,25 @@ async def _scrape_fb_fallback_async(
 async def _scrape_facebook_async(
     keywords: list[str],
     persons: list[str],
+    policy_focuses: list[str],
     headless: bool,
 ) -> list[dict]:
     """
-    依提取的人物/環保團體名稱，動態搜尋 Facebook 站內貼文。
+    依提取的人物/環保團體名稱 + 政策焦點，動態搜尋 Facebook 站內貼文。
+    搜尋詞 = persons + policy_focuses，最多 10 個，與 Threads 邏輯一致。
     若無任何實體，退回備援固定粉絲頁。
     """
     from playwright.async_api import async_playwright
+
+    # 搜尋詞 = persons + policy_focuses，最多 10 個
+    search_terms: list[str] = []
+    for entity in persons:
+        if entity not in search_terms:
+            search_terms.append(entity)
+    for focus in policy_focuses:
+        if focus not in search_terms:
+            search_terms.append(focus)
+    search_terms = search_terms[:10]
 
     results = []
     async with async_playwright() as p:
@@ -263,10 +275,10 @@ async def _scrape_facebook_async(
         page = await context.new_page()
         await page.add_init_script(_STEALTH_JS)
 
-        if persons:
-            for entity in persons[:6]:  # 最多 6 個實體
-                entity_posts = await _scrape_fb_entity_async(page, entity, keywords)
-                results.extend(entity_posts)
+        if search_terms:
+            for term in search_terms:
+                term_posts = await _scrape_fb_entity_async(page, term, keywords)
+                results.extend(term_posts)
                 await asyncio.sleep(random.uniform(2.0, 4.0))
         else:
             print("[social_scraper] FB: 無實體資料，使用備援固定頁面")
@@ -453,7 +465,7 @@ def scrape_social(
     # ── Facebook ──────────────────────────────────────────────────────────────
     try:
         print("[social_scraper] Facebook 爬梳中...")
-        fb_raw = _run_async(_scrape_facebook_async(keywords, persons, headless))
+        fb_raw = _run_async(_scrape_facebook_async(keywords, persons, policy_focuses, headless))
     except Exception as e:
         print(f"[social_scraper] Facebook 整體失敗: {e}")
 
