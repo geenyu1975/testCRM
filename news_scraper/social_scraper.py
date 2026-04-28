@@ -37,15 +37,11 @@ _USER_AGENTS = [
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
 ]
 
-# Facebook 目標粉絲頁（環境相關官方頁面）
-FACEBOOK_PAGES = [
-    {"slug": "moenv",      "label": "環境部"},
-    {"slug": "taipeiepa",  "label": "北市環保局"},
-    {"slug": "epanews",    "label": "環保署"},
+# Facebook 備援固定頁面（當無法從新聞提取到任何實體時使用）
+FACEBOOK_FALLBACK_PAGES = [
+    {"slug": "moenv",     "label": "環境部"},
+    {"slug": "taipeiepa", "label": "北市環保局"},
 ]
-
-# Threads 固定追蹤搜尋詞（動態人物/政策焦點在執行時疊加）
-THREADS_BASE_TERMS = ["環境部", "碳費", "空污", "彭啓明", "淨零"]
 
 # 每個搜尋詞最多抓取貼文數
 MAX_POSTS_PER_TERM = 8
@@ -125,94 +121,140 @@ async def _new_browser_context(p, headless: bool):
 
 # ── Facebook Scraper ──────────────────────────────────────────────────────────
 
-async def _scrape_fb_page_async(
-    page, slug: str, label: str, keywords: list[str]
+_FB_POST_EXTRACT_JS = """
+    () => {
+        const texts = [];
+        const selectors = [
+            '[data-ad-preview="message"]',
+            'div[dir="auto"][class*="x193iq5w"]',
+            'div[class*="xdj266r"][dir="auto"]',
+            '.userContent',
+            'div[data-testid="post_message"]',
+        ];
+        for (const sel of selectors) {
+            const els = document.querySelectorAll(sel);
+            if (els.length > 0) {
+                els.forEach(el => {
+                    const text = el.innerText?.trim() || '';
+                    if (text.length > 20) texts.push(text);
+                });
+                if (texts.length > 0) break;
+            }
+        }
+        return texts.slice(0, 15);
+    }
+"""
+
+
+async def _dismiss_fb_popups(page) -> None:
+    """嘗試關閉 Facebook 彈出視窗（Cookie banner / 登入提示）。"""
+    for dismiss_sel in [
+        "[aria-label='關閉']",
+        "[aria-label='Close']",
+        "div[role='dialog'] button[type='submit']",
+    ]:
+        try:
+            btn = page.locator(dismiss_sel).first
+            if await btn.count() > 0:
+                await btn.click()
+                await asyncio.sleep(0.5)
+        except Exception:
+            pass
+
+
+async def _scrape_fb_entity_async(
+    page, entity: str, keywords: list[str]
 ) -> list[dict]:
     """
-    抓取單一 Facebook 公開粉絲頁的最新貼文。
-    偵測到登入牆時直接跳過，不拋出例外。
+    依人物姓名或環保團體名稱，搜尋 Facebook 站內最新公開貼文。
+    使用 Facebook 搜尋貼文頁（/search/posts/?q=...），不依賴固定粉絲頁 slug。
     """
-    url = f"https://www.facebook.com/{slug}/"
+    encoded = urllib.parse.quote(entity)
+    url = f"https://www.facebook.com/search/posts/?q={encoded}"
     posts = []
 
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         await asyncio.sleep(random.uniform(2.0, 3.5))
+        await _dismiss_fb_popups(page)
 
-        # 嘗試關閉彈出視窗（Cookie banner / 登入提示）
-        for dismiss_sel in [
-            "[aria-label='關閉']",
-            "[aria-label='Close']",
-            "div[role='dialog'] button[type='submit']",
-        ]:
-            try:
-                btn = page.locator(dismiss_sel).first
-                if await btn.count() > 0:
-                    await btn.click()
-                    await asyncio.sleep(0.5)
-            except Exception:
-                pass
-
-        # 滾動載入更多貼文
         for _ in range(3):
             await page.evaluate("window.scrollBy(0, window.innerHeight * 0.8)")
             await asyncio.sleep(random.uniform(0.8, 1.5))
 
-        # 嘗試多種 Facebook DOM 結構（桌面版 2024）
-        raw_texts: list[str] = await page.evaluate("""
-            () => {
-                const texts = [];
-                const selectors = [
-                    '[data-ad-preview="message"]',
-                    'div[dir="auto"][class*="x193iq5w"]',
-                    'div[class*="xdj266r"][dir="auto"]',
-                    '.userContent',
-                    'div[data-testid="post_message"]',
-                ];
-                for (const sel of selectors) {
-                    const els = document.querySelectorAll(sel);
-                    if (els.length > 0) {
-                        els.forEach(el => {
-                            const text = el.innerText?.trim() || '';
-                            if (text.length > 20) texts.push(text);
-                        });
-                        if (texts.length > 0) break;
-                    }
-                }
-                return texts.slice(0, 15);
-            }
-        """)
+        raw_texts: list[str] = await page.evaluate(_FB_POST_EXTRACT_JS)
 
         matched = 0
+        filter_kws = keywords + [entity]
         for text in raw_texts:
-            if not any(kw in text for kw in keywords):
+            if not any(kw in text for kw in filter_kws):
                 continue
-            kw_found = [kw for kw in keywords if kw in text]
+            kw_found = [kw for kw in keywords if kw in text] or [entity]
             posts.append({
-                "title":         text[:30].replace("\n", " ").strip(),
-                "summary":       text[:200].replace("\n", " ").strip(),
-                "source":        f"Facebook/{label}",
-                "published":     datetime.now().strftime("%Y-%m-%d"),
-                "url":           url,
+                "title":          text[:30].replace("\n", " ").strip(),
+                "summary":        text[:200].replace("\n", " ").strip(),
+                "source":         f"Facebook/{entity}",
+                "published":      datetime.now().strftime("%Y-%m-%d"),
+                "url":            url,
                 "keywords_found": kw_found,
-                "source_type":   "social",
+                "source_type":    "social",
             })
             matched += 1
             if matched >= MAX_POSTS_PER_TERM:
                 break
 
-        print(f"[social_scraper] FB/{label}: 取得 {matched} 則命中貼文")
+        print(f"[social_scraper] FB 搜尋「{entity}」: 取得 {matched} 則")
 
     except Exception as e:
-        print(f"[social_scraper] FB/{label} 失敗: {type(e).__name__}: {e}")
+        print(f"[social_scraper] FB 搜尋「{entity}」失敗: {type(e).__name__}: {e}")
 
+    return posts
+
+
+async def _scrape_fb_fallback_async(
+    page, slug: str, label: str, keywords: list[str]
+) -> list[dict]:
+    """備援：直接抓取固定粉絲頁（當 persons 為空時使用）。"""
+    url = f"https://www.facebook.com/{slug}/"
+    posts = []
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+        await asyncio.sleep(random.uniform(2.0, 3.0))
+        await _dismiss_fb_popups(page)
+        for _ in range(2):
+            await page.evaluate("window.scrollBy(0, window.innerHeight)")
+            await asyncio.sleep(1.0)
+        raw_texts: list[str] = await page.evaluate(_FB_POST_EXTRACT_JS)
+        for text in raw_texts:
+            if not any(kw in text for kw in keywords):
+                continue
+            kw_found = [kw for kw in keywords if kw in text]
+            posts.append({
+                "title":          text[:30].replace("\n", " ").strip(),
+                "summary":        text[:200].replace("\n", " ").strip(),
+                "source":         f"Facebook/{label}",
+                "published":      datetime.now().strftime("%Y-%m-%d"),
+                "url":            url,
+                "keywords_found": kw_found,
+                "source_type":    "social",
+            })
+            if len(posts) >= MAX_POSTS_PER_TERM:
+                break
+        print(f"[social_scraper] FB/{label}（備援）: 取得 {len(posts)} 則")
+    except Exception as e:
+        print(f"[social_scraper] FB/{label} 備援失敗: {type(e).__name__}: {e}")
     return posts
 
 
 async def _scrape_facebook_async(
     keywords: list[str],
+    persons: list[str],
     headless: bool,
 ) -> list[dict]:
+    """
+    依提取的人物/環保團體名稱，動態搜尋 Facebook 站內貼文。
+    若無任何實體，退回備援固定粉絲頁。
+    """
     from playwright.async_api import async_playwright
 
     results = []
@@ -221,12 +263,19 @@ async def _scrape_facebook_async(
         page = await context.new_page()
         await page.add_init_script(_STEALTH_JS)
 
-        for fb_page in FACEBOOK_PAGES:
-            page_posts = await _scrape_fb_page_async(
-                page, fb_page["slug"], fb_page["label"], keywords
-            )
-            results.extend(page_posts)
-            await asyncio.sleep(random.uniform(2.0, 4.0))
+        if persons:
+            for entity in persons[:6]:  # 最多 6 個實體
+                entity_posts = await _scrape_fb_entity_async(page, entity, keywords)
+                results.extend(entity_posts)
+                await asyncio.sleep(random.uniform(2.0, 4.0))
+        else:
+            print("[social_scraper] FB: 無實體資料，使用備援固定頁面")
+            for fb_page in FACEBOOK_FALLBACK_PAGES:
+                fallback_posts = await _scrape_fb_fallback_async(
+                    page, fb_page["slug"], fb_page["label"], keywords
+                )
+                results.extend(fallback_posts)
+                await asyncio.sleep(random.uniform(2.0, 4.0))
 
         await browser.close()
     return results
@@ -242,14 +291,18 @@ async def _scrape_threads_async(
 ) -> list[dict]:
     from playwright.async_api import async_playwright
 
-    # 合併搜尋詞：固定關鍵字 + 提取人物（前 4 人）+ 政策焦點（前 3 個）
-    search_terms = list(THREADS_BASE_TERMS)
-    for person in persons[:4]:
-        if person not in search_terms:
-            search_terms.append(person)
-    for focus in policy_focuses[:3]:
+    # 搜尋詞 = 人物/環保團體名稱 + 政策焦點短語，最多 10 個
+    # 若兩者皆空，退回預設關鍵字（環境部、碳費）確保不空手而歸
+    search_terms: list[str] = []
+    for entity in persons:
+        if entity not in search_terms:
+            search_terms.append(entity)
+    for focus in policy_focuses:
         if focus not in search_terms:
             search_terms.append(focus)
+    if not search_terms:
+        search_terms = ["環境部", "碳費", "空污"]  # 最後備援
+    search_terms = search_terms[:10]
 
     results = []
     seen_urls: set[str] = set()
@@ -400,7 +453,7 @@ def scrape_social(
     # ── Facebook ──────────────────────────────────────────────────────────────
     try:
         print("[social_scraper] Facebook 爬梳中...")
-        fb_raw = _run_async(_scrape_facebook_async(keywords, headless))
+        fb_raw = _run_async(_scrape_facebook_async(keywords, persons, headless))
     except Exception as e:
         print(f"[social_scraper] Facebook 整體失敗: {e}")
 
