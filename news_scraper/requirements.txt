@@ -6,3 +6,7 @@ lxml>=5.0.0
 openai>=1.0.0
 fastapi>=0.110.0
 uvicorn[standard]>=0.29.0
+# ── 社群爬梳 ──────────────────────────────────────────────
+playwright>=1.44.0          # 社群爬梳（FB/Threads），需另執行 playwright install chromium
+# ── 實體提取（Claude Haiku） ──────────────────────────────
+anthropic>=0.28.0           # Claude API SDK，需在 .env 設定 ANTHROPIC_API_KEY

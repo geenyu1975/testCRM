@@ -97,6 +97,7 @@ class NewsArticle:
     full_text: str = ""
     is_updated: bool = False       # True if same URL appeared before but content changed
     previous_summary: str = ""     # Previous summary before the update
+    source_type: str = "news"      # "news" | "social"（社群貼文標記）
 
 
 def find_keywords(text: str) -> list:
@@ -580,7 +581,8 @@ def scrape_youtube(keywords: list[str]) -> list[NewsArticle]:
                     summary=summary or title,
                     url=url,
                     source=source,
-                    date=pub_at,
+                    published=pub_at,
+                    keywords_found=find_keywords(title + " " + summary),
                 ))
 
             time.sleep(0.5)  # 避免超出速率限制

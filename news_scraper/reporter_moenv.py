@@ -275,9 +275,20 @@ _NARRATIVE_TEMPLATE = """\
 def _call_perplexity_narrative(
     topic_name: str, articles: list, date_str: str, client
 ) -> dict:
-    """呼叫 Perplexity 為單一議題生成兩段敘事，回傳 dict。"""
+    """
+    呼叫 Perplexity 為單一議題生成兩段敘事，回傳 dict。
+    僅使用 source_type='news' 的文章，社群貼文不納入 AI 敘事分析。
+    """
+    # 只取新聞類文章輸入 AI，避免社群口語貼文干擾正式報告
+    news_only = [
+        (a, s) for a, s in articles
+        if getattr(a, "source_type", "news") == "news"
+    ]
+    if not news_only:
+        news_only = articles  # fallback：若全為社群來源則全部使用
+
     news_list_lines = []
-    for i, (article, sentiment) in enumerate(articles, 1):
+    for i, (article, sentiment) in enumerate(news_only, 1):
         icon = {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(sentiment.label, "")
         line = f"{i}. {icon}【{article.source}】{article.title}"
         if article.summary:
@@ -287,7 +298,7 @@ def _call_perplexity_narrative(
     prompt = _NARRATIVE_TEMPLATE.format(
         date=date_str,
         topic=topic_name,
-        count=len(articles),
+        count=len(news_only),
         news_list="\n\n".join(news_list_lines),
     )
 
@@ -320,22 +331,65 @@ def _call_perplexity_narrative(
 
 # ── Markdown 渲染 ─────────────────────────────────────────────────────────────
 
+def _render_article_line(article, sentiment) -> str:
+    """渲染單篇文章為 Markdown 清單行。"""
+    icon = {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(sentiment.label, "")
+    src  = f"（{article.source}）" if article.source else ""
+    link = f"[{article.title}]({article.url})" if article.url else article.title
+    return f"{icon} **{link}**{src}  "
+
+
 def _render_topic_md(idx: int, topic: dict, narrative: dict) -> str:
-    """將單一議題渲染成 Markdown 字串。"""
+    """
+    將單一議題渲染成 Markdown 字串。
+    source_type='news' 的文章列在「📰 新聞報導」，
+    source_type='social' 的貼文列在「💬 社群反應」並列顯示。
+    """
     name     = topic["name"]
     articles = topic["articles"]
-    count    = len(articles)
 
-    lines = [f"## 議題{idx}：{name}，輿情 {count} 則", ""]
+    # 依來源分組
+    news_items   = [(a, s) for a, s in articles if getattr(a, "source_type", "news") == "news"]
+    social_items = [(a, s) for a, s in articles if getattr(a, "source_type", "news") == "social"]
 
-    for article, sentiment in articles:
-        icon = {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(sentiment.label, "")
-        src  = f"（{article.source}）" if article.source else ""
-        link = f"[{article.title}]({article.url})" if article.url else article.title
-        lines.append(f"{icon} **{link}**{src}  ")
+    news_count   = len(news_items)
+    social_count = len(social_items)
+    total        = len(articles)
 
-    lines += ["", "---", ""]
+    # ── 標題 ──────────────────────────────────────────────────────────────────
+    if social_count > 0:
+        lines = [
+            f"## 議題{idx}：{name}，共 {total} 則"
+            f"（新聞 {news_count} 則 ＋ 社群 {social_count} 則）",
+            "",
+        ]
+    else:
+        lines = [f"## 議題{idx}：{name}，輿情 {total} 則", ""]
 
+    # ── 新聞報導 ──────────────────────────────────────────────────────────────
+    if news_items:
+        if social_count > 0:
+            lines += [f"### 📰 新聞報導（{news_count} 則）", ""]
+        for article, sentiment in news_items:
+            lines.append(_render_article_line(article, sentiment))
+        lines.append("")
+
+    # ── 社群反應 ──────────────────────────────────────────────────────────────
+    if social_items:
+        lines += [f"### 💬 社群反應（{social_count} 則）", ""]
+        for article, sentiment in social_items:
+            icon = {"正向": "🟢", "中立": "⬜", "負向": "🔴"}.get(sentiment.label, "")
+            src  = f"【{article.source}】"
+            link = f"[{article.title}]({article.url})" if article.url else article.title
+            lines.append(f"{icon} {src}{link}  ")
+            if article.summary and article.summary != article.title:
+                # 顯示貼文摘要（社群貼文通常是完整內容）
+                lines.append(f"   > {article.summary[:120]}  ")
+        lines.append("")
+
+    lines += ["---", ""]
+
+    # ── AI 敘事（僅依據新聞） ─────────────────────────────────────────────────
     if narrative["summary"]:
         lines += ["### 新聞輿情重點", "", narrative["summary"], ""]
 
