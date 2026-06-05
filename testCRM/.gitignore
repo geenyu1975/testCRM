@@ -1,0 +1,22 @@
+# 敏感資訊
+.env
+
+# Python 虛擬環境
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Node.js
+node_modules/
+
+# 評測資料（含個資，不上版控）
+evaluation_result.csv
+input.csv
+
+# Word 報告
+*.docx
+
+# 系統檔
+.DS_Store
+Thumbs.db
